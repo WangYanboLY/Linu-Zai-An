@@ -1,22 +1,44 @@
 import AppKit
 import SwiftUI
 
-/// Lets the pet and notifications bring a particular lane forward.
+enum DashboardPage: String, CaseIterable, Identifiable {
+    case conversations = "对话"
+    case work = "任务"
+    case library = "全部"
+
+    var id: String { rawValue }
+}
+
+/// Lets the pet and notifications bring a particular page or work item forward.
 @MainActor
 final class DashboardRoute: ObservableObject {
     @Published private(set) var version = 0
-    private(set) var lane: Lane = .running
+    private(set) var page: DashboardPage = .conversations
+    private(set) var work: String?
 
-    func show(_ lane: Lane) {
-        self.lane = lane
+    /// Results belong to work, everything else to conversations.
+    func show(_ lane: Lane) { go(lane == .answers ? .work : .conversations, nil) }
+    func show(work id: String) { go(.work, id) }
+
+    private func go(_ page: DashboardPage, _ work: String?) {
+        self.page = page
+        self.work = work
         version += 1
     }
+}
+
+/// A conversation shown from a work item, which stays one click away.
+struct ConversationVisit: Equatable {
+    let link: WorkLink
+    let work: WorkItem
+    var id: String { WorkLink.canonical(link.id) }
 }
 
 struct DashboardView: View {
     static let size = NSSize(width: 418, height: 566)
 
     @ObservedObject var store: TaskStore
+    @ObservedObject var work: WorkStore
     @ObservedObject var inbox: AnswerInbox
     @ObservedObject var resolutions: ManualResolutionStore
     @ObservedObject var thoughtStore: ThoughtStore
@@ -27,31 +49,43 @@ struct DashboardView: View {
     let onChangeLook: () -> Void
     let onQuit: () -> Void
 
-    /// Nil shows every conversation instead of one lane.
-    @State private var lane: Lane? = .running
+    @State private var page: DashboardPage = .conversations
+    @State private var focus: String?
+    @State private var visit: ConversationVisit?
     @State private var category: SourceCategory = .claude
     @State private var query = ""
     @State private var thoughtDraft = ""
     @State private var feedback = ""
     @State private var showThoughts = false
     @State private var showResolved = false
+    @State private var showRecent = false
     @State private var burst: PanelBurst?
 
-    private var theme: PanelTheme { look.panelTheme }
+    private var theme: PanelTheme { look.panelTheme.stationery }
     private var colors: PanelTheme.Colors { theme.colors }
 
     var body: some View {
-        let overview = Overview(store: store, inbox: inbox, resolutions: resolutions)
+        let overview = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions)
         PanelWindow(theme: theme) {
             VStack(spacing: 0) {
                 titleBar
-                laneBar(overview)
-                sourceTabs(overview)
+                pageBar(overview)
+                if page == .library { sourceTabs }
                 Group {
-                    if let lane { laneList(lane, overview) } else { everyConversation }
+                    switch page {
+                    case .conversations: conversationList(overview)
+                    case .work:
+                        WorkPage(work: work, library: library, tasks: store.tasks, focus: $focus,
+                                 onOpen: open, onLocate: locate, source: source, onFinish: finish,
+                                 isHandled: { $0.conversation.map(resolutions.isResolved) ?? false },
+                                 empty: AnyView(empty(overview.count(.attention) > 0
+                                     ? "\(overview.count(.attention)) 个对话需要处理" : "还没有任务")))
+                    case .library: everyConversation
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 .background(colors.paper)
+                .environment(\.deskReading, true)
                 .overlay(alignment: .top) { PanelRule() }
                 .overlay(alignment: .bottom) { PanelRule() }
                 .zIndex(-1)
@@ -62,9 +96,9 @@ struct DashboardView: View {
         .overlay { if let burst { burst.id(burst.id) } }
         .onAppear {
             library.reload()
-            follow(route.lane)
+            follow()
         }
-        .onChange(of: route.version) { _ in follow(route.lane) }
+        .onChange(of: route.version) { _ in follow() }
         .onChange(of: store.generatedAt) { _ in library.reload() }
     }
 
@@ -94,45 +128,48 @@ struct DashboardView: View {
         .overlay(alignment: .bottom) { PanelRule() }
     }
 
-    /// The same circles as above the pet, in the same order.
-    private func laneBar(_ overview: Overview) -> some View {
-        HStack(spacing: 0) {
-            ForEach(Lane.allCases) { option in
-                let selected = lane == option
-                Button { show(option, overview) } label: {
-                    HStack(spacing: 6) {
-                        LaneBadge(lane: option, count: overview.count(option), theme: theme, diameter: 24)
-                        PanelText(option.title, bold: true)
+    private func pageBar(_ overview: Overview) -> some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            ForEach(DashboardPage.allCases) { option in
+                let selected = page == option
+                Button {
+                    visit = nil
+                    page = option
+                } label: {
+                    HStack(spacing: 7) {
+                        if option == .library {
+                            PanelIcon(.search)
+                        } else {
+                            DeskSymbol(kind: option == .conversations ? .conversation : .checklist, selected: selected)
+                        }
+                        DeskHeading(title: option.rawValue)
+                        if option == .conversations, overview.count(.attention) > 0 {
+                            CountChip(count: overview.count(.attention), lane: .attention)
+                        }
                     }
-                    .fixedSize()
-                    .padding(.horizontal, 7)
-                    .frame(height: 36)
+                    .foregroundStyle(selected ? colors.ink : colors.muted)
+                    .frame(maxWidth: option == .library ? 86 : .infinity)
+                    .frame(height: selected ? 40 : 35)
+                    .background(alignment: .top) { TabBackground(selected: selected) }
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PanelButtonStyle(fill: selected ? theme.color(option) : nil,
-                                              ink: selected ? colors.laneInk : nil, sunken: selected))
+                .buttonStyle(.plain)
+                .padding(.bottom, selected ? -2 : 0)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                Spacer(minLength: 4)
             }
-            Button { lane = nil } label: {
-                PanelText("全部", bold: true).fixedSize().padding(.horizontal, 9).frame(height: 36)
-            }
-            .buttonStyle(PanelButtonStyle(fill: lane == nil ? colors.ink : nil, ink: lane == nil ? colors.card : nil,
-                                          sunken: lane == nil))
-            .accessibilityAddTraits(lane == nil ? .isSelected : [])
         }
-        .padding(.leading, 12).padding(.trailing, 14).padding(.top, 12)
+        .padding(.horizontal, 12)
+        .frame(height: 48, alignment: .bottom)
     }
 
-    /// The two sources split the selected circle's number between them.
-    private func sourceTabs(_ overview: Overview) -> some View {
+    private var sourceTabs: some View {
         HStack(alignment: .bottom, spacing: 6) {
             ForEach(SourceCategory.allCases) { option in
                 let selected = category == option
                 Button { category = option } label: {
                     HStack(spacing: 8) {
                         PanelText(option.title, bold: true)
-                        CountChip(count: lane.map { overview.count($0, in: option) }
-                                    ?? library.conversations(in: option, matching: query).count, lane: lane)
+                        CountChip(count: library.conversations(in: option, matching: query).count)
                     }
                     .foregroundStyle(colors.ink)
                     .frame(maxWidth: .infinity)
@@ -147,37 +184,116 @@ struct DashboardView: View {
             }
         }
         .padding(.horizontal, 12)
-        .frame(height: 52, alignment: .bottom)
+        .frame(height: 40, alignment: .bottom)
     }
 
-    // MARK: One lane
+    // MARK: Conversations that run or wait, on both sides
 
-    private func laneList(_ lane: Lane, _ overview: Overview) -> some View {
-        let items = overview.items(lane, in: category)
-        return ScrollView {
+    private func conversationList(_ overview: Overview) -> some View {
+        let waiting = overview.items(.attention), running = overview.items(.running)
+        let listed = Set((waiting + running + overview.recentAnswers).map { WorkLink.canonical($0.id) })
+        return VStack(spacing: 0) {
+            if let visit { wayBack(visit) }
+            ScrollViewReader { scroll in
+                conversationScroll(overview, waiting, running, listed)
+                    .onAppear { reveal(visit, scroll) }
+                    .onChange(of: visit) { reveal($0, scroll) }
+            }
+        }
+    }
+
+    /// Stays above the list, so the work is one click away however far it is scrolled.
+    private func wayBack(_ visit: ConversationVisit) -> some View {
+        Button { showWork(visit.work.id) } label: {
+            HStack(spacing: 8) {
+                PanelIcon(.right).rotationEffect(.degrees(180)).frame(width: 12, height: 14)
+                PanelText("回到任务", bold: true).fixedSize()
+                PanelText(work.item(visit.work.id)?.title ?? visit.work.title, limit: 1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(colors.ink)
+            .padding(.horizontal, 12).frame(height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(colors.desk.opacity(0.5))
+        .overlay(alignment: .bottom) { PanelRule(faint: true) }
+    }
+
+    private func reveal(_ visit: ConversationVisit?, _ scroll: ScrollViewProxy) {
+        guard let visit else { return }
+        DispatchQueue.main.async { scroll.scrollTo(visit.id, anchor: UnitPoint(x: 0, y: 0.045)) }
+    }
+
+    private func conversationScroll(_ overview: Overview, _ waiting: [AgentTask], _ running: [AgentTask],
+                                    _ listed: Set<String>) -> some View {
+        ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                // A conversation that neither runs nor waits has no card below.
+                if let visit, !listed.contains(visit.id) {
+                    LocatedCard(link: visit.link, works: work.items(of: visit.link.id), onWork: showWork,
+                                onOpen: destination(of: visit.link) == nil ? nil : { open(visit.link) })
+                        .overlay { VisitMark() }
+                        .id(visit.id)
+                }
                 if store.isStale { notice("采集器未更新，快照超过 15 秒，以下状态可能过期") }
                 if !store.message.isEmpty { notice(store.message) }
                 if resolutions.storageError != nil { notice("已处理记录暂时无法保存；请检查本机存储。") }
-                if items.isEmpty { empty(lane.emptyMessage) }
-                if lane == .answers && items.count > 3 {
-                    Button { inbox.markRead(items) } label: {
-                        PanelText("\(category.title) 的全部已读").padding(.horizontal, 10).frame(height: 28)
+                if let error = work.storageError { notice(error) }
+                if overview.count(.attention) > 0 {
+                    section(.attention, overview)
+                    ForEach(overview.requests) { event in
+                        let link = conversation(of: event), works = work.items(of: event)
+                        RequestCard(event: event, source: link.map { SourceStyle.label($0.source, id: $0.id) },
+                                    title: link?.name(nil) ?? (works.count == 1 ? works[0].title : "未命名对话"),
+                                    works: works, onWork: showWork, onOpen: source(event)) { finish(event) }
                     }
-                    .buttonStyle(PanelButtonStyle())
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    ForEach(waiting) { card($0, .attention) }
                 }
-                ForEach(items) { item in
-                    ConversationCard(task: item, lane: lane, onOpen: { open(item) }, onTick: { tick(item) })
+                if !running.isEmpty {
+                    section(.running, overview)
+                    ForEach(running) { card($0, .running) }
                 }
-                if lane != .answers { resolvedSection }
+                if overview.count(.attention) + running.count == 0 { empty(Lane.running.emptyMessage) }
+                recentSection(overview.recentAnswers)
+                resolvedSection
                 thoughtsSection
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.leading, 12).padding(.trailing, 14).padding(.vertical, 14)
         }
         .scrollIndicators(.never)
-        .id("\(lane.rawValue):\(category.rawValue)")
+    }
+
+    private func section(_ lane: Lane, _ overview: Overview) -> some View {
+        HStack(spacing: 6) {
+            LaneBadge(lane: lane, count: overview.count(lane), theme: theme, diameter: 22)
+            DeskHeading(title: lane.title).foregroundStyle(colors.ink)
+        }
+    }
+
+    private func card(_ task: AgentTask, _ lane: Lane) -> some View {
+        ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: showWork,
+                         onOpen: { open(task) }, onTick: { tick(task) })
+            .overlay { if visit?.id == WorkLink.canonical(task.id) { VisitMark() } }
+            .id(WorkLink.canonical(task.id))
+    }
+
+    @ViewBuilder
+    private func recentSection(_ answers: [AgentTask]) -> some View {
+        if !answers.isEmpty {
+            disclosure("最近回答", count: answers.count, isOpen: $showRecent)
+            if showRecent {
+                if answers.count > 3 {
+                    Button { inbox.markRead(answers) } label: {
+                        PanelText("全部已读").padding(.horizontal, 10).frame(height: 28)
+                    }
+                    .buttonStyle(PanelButtonStyle())
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+                ForEach(answers) { card($0, .answers) }
+            }
+        }
     }
 
     private func empty(_ text: String) -> some View {
@@ -191,7 +307,7 @@ struct DashboardView: View {
 
     @ViewBuilder
     private var resolvedSection: some View {
-        let entries = resolutions.resolved.filter { category.includes($0.source) }.sorted { $0.resolvedAt > $1.resolvedAt }
+        let entries = resolutions.resolved.sorted { $0.resolvedAt > $1.resolvedAt }
         if !entries.isEmpty {
             disclosure("已处理", count: entries.count, isOpen: $showResolved)
             if showResolved {
@@ -306,7 +422,7 @@ struct DashboardView: View {
 
     private func field(_ prompt: String, text: Binding<String>) -> some View {
         TextField("", text: text, prompt: Text(prompt).foregroundColor(colors.muted), axis: .vertical)
-            .font(theme.font(bold: false, scale: 1))
+            .font(.system(size: 13.5))
             .foregroundColor(colors.ink)
             .tint(colors.ink)
             .textFieldStyle(.plain)
@@ -346,16 +462,75 @@ struct DashboardView: View {
 
     // MARK: Actions
 
-    private func follow(_ lane: Lane) {
-        show(lane, Overview(store: store, inbox: inbox, resolutions: resolutions))
+    private func follow() {
+        visit = nil
+        page = route.page
+        focus = route.work
     }
 
-    /// Opens on the source that has something to show.
-    private func show(_ lane: Lane, _ overview: Overview) {
-        self.lane = lane
-        if overview.count(lane, in: category) == 0,
-           let other = SourceCategory.allCases.first(where: { overview.count(lane, in: $0) > 0 }) {
-            category = other
+    private func showWork(_ id: String) {
+        visit = nil
+        page = .work
+        focus = id
+    }
+
+    /// Shows one conversation of a work item without leaving the panel.
+    private func locate(_ link: WorkLink, from item: WorkItem) {
+        let next = ConversationVisit(link: link, work: item)
+        let recent = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions).recentAnswers
+        if recent.contains(where: { WorkLink.canonical($0.id) == next.id }) { showRecent = true }
+        visit = next
+        page = .conversations
+    }
+
+    private func destination(of link: WorkLink) -> URL? {
+        let id = WorkLink.canonical(link.id)
+        return store.tasks.first { WorkLink.canonical($0.id) == id }?.destination ?? link.destination
+            ?? library.conversations.first { WorkLink.canonical($0.id) == id }?.destination
+    }
+
+    /// Opens the conversation an event came from. The event itself stays unticked.
+    private func source(_ event: WorkEvent) -> (() -> Void)? {
+        guard let link = conversation(of: event), destination(of: link) != nil else { return nil }
+        return { open(link) }
+    }
+
+    /// The conversation behind an event, as the newest source names it.
+    private func conversation(of event: WorkEvent) -> WorkLink? {
+        guard let id = event.conversation.map(WorkLink.canonical) else { return nil }
+        if let task = store.tasks.first(where: { WorkLink.canonical($0.id) == id }) {
+            return WorkLink(id: task.id, source: task.source, title: task.displayTitle, url: task.url)
+        }
+        if let known = library.conversations.first(where: { WorkLink.canonical($0.id) == id }) {
+            return WorkLink(id: known.id, source: known.source, title: known.title, url: known.url)
+        }
+        return work.items.lazy.flatMap(\.conversations).first { WorkLink.canonical($0.id) == id }
+    }
+
+    private func open(_ link: WorkLink) {
+        if let task = store.tasks.first(where: { WorkLink.canonical($0.id) == WorkLink.canonical(link.id) }) {
+            open(task)
+        } else {
+            open(destination(of: link))
+        }
+    }
+
+    /// Ticks one event off. The conversation it stopped is done with once nothing else in it asks.
+    private func finish(_ event: WorkEvent) {
+        if !event.isResult, let id = event.conversation, work.isLastRequest(event, in: id),
+           let task = store.tasks.first(where: { WorkLink.canonical($0.id) == WorkLink.canonical(id) }),
+           task.lane == .attention, !resolve(task) { return }
+        work.markRead([event])
+        celebrate()
+    }
+
+    private func resolve(_ task: AgentTask) -> Bool {
+        do {
+            try resolutions.markResolved(TaskResolutionObservation(task))
+            return true
+        } catch {
+            feedback = "保存已处理状态失败：\(error.localizedDescription)"
+            return false
         }
     }
 
@@ -373,12 +548,8 @@ struct DashboardView: View {
         if task.lane == .answers {
             inbox.markRead([task])
         } else {
-            do {
-                try resolutions.markResolved(TaskResolutionObservation(task))
-            } catch {
-                feedback = "保存已处理状态失败：\(error.localizedDescription)"
-                return
-            }
+            guard resolve(task) else { return }
+            if task.lane == .attention { work.markRead(conversation: task.id) }
         }
         celebrate()
     }
@@ -406,10 +577,39 @@ private struct ConversationCard: View {
     @Environment(\.panelTheme) private var theme
     let task: AgentTask
     let lane: Lane
+    let works: [WorkItem]
+    @State private var expanded = false
+    let onWork: (String) -> Void
     let onOpen: () -> Void
     let onTick: () -> Void
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            row
+            if works.count > 1 {
+                Button { expanded.toggle() } label: {
+                    HStack(spacing: 6) {
+                        PanelIcon(expanded ? .down : .right).frame(width: 12, height: 14)
+                        PanelText("\(works.count) 个任务", bold: true)
+                        Spacer(minLength: 0)
+                    }
+                    .foregroundStyle(theme.colors.muted)
+                    .frame(minHeight: 20)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.leading, 26)
+                .accessibilityValue(expanded ? "已展开" : "已折叠")
+            }
+            if expanded || works.count == 1 {
+                ForEach(works) { WorkRow(item: $0, onWork: onWork).padding(.leading, works.count > 1 ? 44 : 26) }
+            }
+        }
+        .padding(10)
+        .panelFrame(theme.colors.card, lifted: true)
+    }
+
+    private var row: some View {
         HStack(alignment: .top, spacing: 8) {
             PanelCheckbox(isOn: false, label: lane == .answers ? "标为已读" : "标为已处理", action: onTick)
             Button(action: onOpen) {
@@ -418,7 +618,11 @@ private struct ConversationCard: View {
                         PanelText(task.displayTitle, bold: true, limit: 2).padding(.top, 3)
                         if let reason = task.reason { PanelText(reason, limit: 3) }
                         HStack(spacing: 8) {
-                            PanelText(task.projectName ?? SourceStyle.label(task.source, id: task.id), limit: 1)
+                            PanelText(SourceStyle.label(task.source, id: task.id)).fixedSize()
+                            if let project = task.projectName {
+                                PanelText("·")
+                                PanelText(project, limit: 1)
+                            }
                             if let progress = task.observedProgress { PanelText(progress) }
                             Spacer(minLength: 0)
                             PanelText(TimeText.compact(task.updatedAt)).fixedSize()
@@ -433,13 +637,53 @@ private struct ConversationCard: View {
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(DeskLinkStyle())
             .disabled(task.destination == nil)
             .help([task.hasDistinctTopicLabel ? task.title : nil, SourceStyle.label(task.source, id: task.id),
                    TimeText.display(task.updatedAt)].compactMap { $0 }.joined(separator: "\n"))
         }
+    }
+}
+
+/// The conversation a work item led to, when it is not in the list by itself.
+private struct LocatedCard: View {
+    @Environment(\.panelTheme) private var theme
+    let link: WorkLink
+    let works: [WorkItem]
+    let onWork: (String) -> Void
+    let onOpen: (() -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button { onOpen?() } label: {
+                HStack(alignment: .top, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        PanelText(link.name(nil), bold: true, limit: 2)
+                        PanelText(SourceStyle.label(link.source, id: link.id)).foregroundStyle(theme.colors.muted)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if onOpen != nil { PanelIcon(.open).foregroundStyle(theme.colors.muted).padding(.top, 3) }
+                }
+                .foregroundStyle(theme.colors.ink)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(DeskLinkStyle())
+            .disabled(onOpen == nil)
+            ForEach(works) { WorkRow(item: $0, onWork: onWork) }
+        }
         .padding(10)
         .panelFrame(theme.colors.card, lifted: true)
+    }
+}
+
+/// Marks the conversation a work item led to.
+private struct VisitMark: View {
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+        PanelBox(theme.style, .card, themeID: theme.id).inset(by: 1)
+            .stroke(theme.colors.ink.opacity(0.55), lineWidth: 2)
+            .allowsHitTesting(false)
     }
 }
 

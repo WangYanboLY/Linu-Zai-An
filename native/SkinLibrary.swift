@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 import SwiftUI
 
-/// A new answer briefly overrides the current task activity.
+/// A new result briefly overrides the current task activity.
 enum TaskIcon: String {
     case active, attention, answers, quiet
     /// A selectable default with no associated task event.

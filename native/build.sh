@@ -39,8 +39,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleURLSchemes</key><array><string>agentpet</string></array>
     <key>CFBundleTypeRole</key><string>Viewer</string>
   </dict></array>
-  <key>CFBundleShortVersionString</key><string>0.10.18</string>
-  <key>CFBundleVersion</key><string>45</string>
+  <key>CFBundleShortVersionString</key><string>0.10.29</string>
+  <key>CFBundleVersion</key><string>56</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -56,7 +56,10 @@ MACOSX_DEPLOYMENT_TARGET=13.0 swiftc \
   "$SCRIPT_DIR/AnswerInbox.swift" \
   "$SCRIPT_DIR/ClaudeDesktopAX.swift" \
   "$SCRIPT_DIR/ClaudeDesktopTaskState.swift" \
+  "$SCRIPT_DIR/ClaudeProjectThread.swift" \
+  "$SCRIPT_DIR/DeskArt.swift" \
   "$SCRIPT_DIR/Dashboard.swift" \
+  "$SCRIPT_DIR/DispatchSummary.swift" \
   "$SCRIPT_DIR/Lanes.swift" \
   "$SCRIPT_DIR/LocalNotifier.swift" \
   "$SCRIPT_DIR/LookPicker.swift" \
@@ -64,15 +67,20 @@ MACOSX_DEPLOYMENT_TARGET=13.0 swiftc \
   "$SCRIPT_DIR/PanelBox.swift" \
   "$SCRIPT_DIR/PanelKit.swift" \
   "$SCRIPT_DIR/PanelTheme.swift" \
+  "$SCRIPT_DIR/PetEntryView.swift" \
   "$SCRIPT_DIR/PetFigure.swift" \
+  "$SCRIPT_DIR/PetInteraction.swift" \
   "$SCRIPT_DIR/PetLook.swift" \
   "$SCRIPT_DIR/PetMotion.swift" \
   "$SCRIPT_DIR/PetSkins.swift" \
+  "$SCRIPT_DIR/PetTaskCard.swift" \
   "$SCRIPT_DIR/PixelPet.swift" \
   "$SCRIPT_DIR/PixelText.swift" \
   "$SCRIPT_DIR/SkinLibrary.swift" \
   "$SCRIPT_DIR/TaskStore.swift" \
   "$SCRIPT_DIR/ThoughtStore.swift" \
+  "$SCRIPT_DIR/WorkPage.swift" \
+  "$SCRIPT_DIR/WorkStore.swift" \
   -o "$CONTENTS/MacOS/AgentPet"
 
 MACOSX_DEPLOYMENT_TARGET=13.0 swiftc \
@@ -104,6 +112,7 @@ cp -X "$COLLECTOR_SOURCE" "$CONTENTS/Resources/collector.py"
 cp -X "$SCRIPT_DIR/../collector/topic_context.py" "$CONTENTS/Resources/topic_context.py"
 cp -X "$SCRIPT_DIR/../collector/topic_labels.py" "$CONTENTS/Resources/topic_labels.py"
 cp -X "$SCRIPT_DIR/../collector/triage.py" "$CONTENTS/Resources/triage.py"
+cp -X "$SCRIPT_DIR/../collector/work_items.py" "$CONTENTS/Resources/work_items.py"
 ditto --norsrc --noextattr "$SCRIPT_DIR/../skins" "$CONTENTS/Resources/skins"
 rm "$CONTENTS/Resources/skins/cut_sheets.py"
 if [[ -f "$SCRIPT_DIR/../README.md" ]]; then

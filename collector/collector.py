@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -24,6 +25,7 @@ from urllib.parse import urlparse
 import triage
 from topic_context import topic_contexts
 from topic_labels import TopicLabels
+from work_items import WorkItems
 
 if os.name == "nt":
     import windows
@@ -125,10 +127,12 @@ def read_columns(path, table, columns, rest="", params=()):
     return read_sqlite(path, "SELECT {} FROM {} {}".format(fields, table, rest), params)
 
 
-def place(task, judged, answered_at=None):
+def place(task, judged, answered_at=None, signals=None):
     """Put a task in one of the pet's lanes, with the reason and the time it earned it."""
     if judged:
         task["lane"], task["reason"] = judged
+        if judged[0] == "attention" and triage.certain(signals or {}):
+            task["needs_you"] = True
         if answered_at:
             task["updated_at"] = iso_from_ms(answered_at)
 
@@ -162,7 +166,9 @@ def codex_threads(codex_home, since=0):
                 for edge in read_sqlite(state, "SELECT child_thread_id FROM thread_spawn_edges")}
     rows = read_columns(
         state, "threads",
-        ("id", "cwd", "title", "name", "agent_path", "source", "thread_source", "updated_at", "updated_at_ms"),
+        ("id", "cwd", "title", "name", "agent_path", "source", "thread_source", "updated_at", "updated_at_ms",
+         "attached_thread_parent_id",
+         "rollout_path"),
         """WHERE archived = 0 AND COALESCE(updated_at_ms, updated_at * 1000) >= ?
            ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC""",
         (since,),
@@ -186,6 +192,46 @@ def codex_request(history, turn):
     return CODEX_REQUESTS[key]
 
 
+
+
+def drop_subagent_reply_lane(history, thread, turn, task):
+    """Keep a proven subagent reply out of recent answers.
+
+    Being attached to a parent proves nothing. The turn's root must exist in the
+    declared parent thread, and the user must not have typed in this turn.
+    Anything unproven leaves the task untouched; only lane and reason ever go.
+    """
+    if turn.get("status") != "completed":
+        return
+    if task.get("lane") not in ("answers", "attention"):
+        return
+    if task.get("needs_you") or task.get("status") in ("waiting", "failed", "working"):
+        return
+    child = thread.get("id")
+    parent = thread.get("attached_thread_parent_id")
+    turn_id = turn.get("turn_id")
+    root = turn.get("root_turn_id")
+    if not all((child, parent, turn_id, root)):
+        return
+    if parent == child or root == turn_id or turn.get("thread_id") != child:
+        return
+    # Keep the columns qualified: a bare name missing from thread_items would
+    # resolve to thread_turns instead of raising.
+    proof = read_sqlite(
+        history,
+        "SELECT 1 AS confirmed FROM thread_turns AS origin"
+        " WHERE origin.thread_id = ? AND origin.turn_id = ?"
+        " AND NOT EXISTS (SELECT 1 FROM thread_items AS item"
+        " WHERE item.thread_id = ? AND item.turn_id = ?"
+        " AND item.item_type = 'userMessage')"
+        " LIMIT 1",
+        (parent, root, child, turn_id),
+    )
+    if proof:
+        task.pop("lane", None)
+        task.pop("reason", None)
+
+
 def collect_codex(codex_home, timestamp):
     """Threads that are running or need the user, then a few recent others."""
     threads = codex_threads(codex_home, timestamp - triage.REQUEST_LIFETIME)
@@ -198,6 +244,7 @@ def collect_codex(codex_home, timestamp):
     latest_turn = {turn["thread_id"]: turn for turn in read_columns(
         history, "thread_turns",
         ("thread_id", "turn_id", "status", "started_at", "completed_at", "duration_ms", "error_json",
+         "root_turn_id",
          "final_agent_item_id", "rollout_ordinal"),
         chosen + " ORDER BY rollout_ordinal", identifiers)}
     receipts = {receipt["thread_id"]: receipt for receipt in read_columns(
@@ -239,12 +286,31 @@ def collect_codex(codex_home, timestamp):
             signals["automatic"] |= task["id"] in scheduled
             if not signals["automatic"]:
                 signals.update(codex_request(history, turn))
-            place(task, triage.judge(signals, timestamp), signals["answered_at"])
+            place(task, triage.judge(signals, timestamp), signals["answered_at"], signals)
         if "lane" in task:
+            drop_subagent_reply_lane(history, thread, turn, task)
             placed.append(task)
         elif timestamp - updated_ms <= CODEX_RECENT_SECONDS * 1000:
             recent.append(task)
     return placed + recent[:8]
+
+
+def codex_work_threads(codex_home, timestamp):
+    """The threads whose plans, questions and results can belong to a work item."""
+    scheduled = scheduled_codex_task_ids(codex_home)
+    threads = codex_threads(codex_home, timestamp - triage.REQUEST_LIFETIME)
+    if not threads:
+        return []
+    identifiers = tuple(thread["id"] for thread in threads)
+    ended = {turn["thread_id"]: int(turn["completed_at"] or 0) * 1000 for turn in read_columns(
+        codex_home / "thread_history_1.sqlite", "thread_turns", ("thread_id", "completed_at", "rollout_ordinal"),
+        "WHERE thread_id IN ({}) ORDER BY rollout_ordinal".format(",".join("?" * len(identifiers))), identifiers)}
+    return [{
+        "id": thread["id"], "cwd": thread["cwd"], "updated_ms": thread["updated_ms"],
+        "title": clean_title(thread["name"] or thread["title"], "Codex 任务"),
+        "automatic": (thread["thread_source"] or "user") != "user" or "codex:" + thread["id"] in scheduled,
+        "rollout_path": thread["rollout_path"], "ended_ms": ended.get(thread["id"], 0),
+    } for thread in threads]
 
 
 def desktop_sessions(desktop_home):
@@ -461,7 +527,7 @@ def collect_claude(claude_home, desktop_home, timestamp, prior_revisions=None):
         if signals["failed"]:
             task["status"] = "failed"
         task["answer_revision"] = session["revision"]
-        place(task, judged, signals["answered_at"])
+        place(task, judged, signals["answered_at"], signals)
     return list(tasks.values())
 
 
@@ -539,7 +605,8 @@ def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions):
         if status == "working":
             task["lane"] = "running"
         elif status == "waiting":
-            place(task, triage.judge({"waiting": triage.waiting(data.get("waitingFor"))}, timestamp))
+            signals = {"waiting": triage.waiting(data.get("waitingFor"))}
+            place(task, triage.judge(signals, timestamp), signals=signals)
         elif entrypoint == "cli" and "answer_revision" in task:
             # A terminal leaves no trace of whether its answer was read.
             answered_at = terminal_ms or status_updated_ms
@@ -692,13 +759,19 @@ def replace(source, target):
 
 
 class Collector:
-    def __init__(self, home=None, codex_home=None, claude_home=None, desktop_home=None):
+    def __init__(self, home=None, codex_home=None, claude_home=None, desktop_home=None, dispatch_file=None):
         user_home = Path.home()
+        dispatch_file = dispatch_file or os.environ.get("AGENT_PET_DISPATCH_FILE")
+        if not dispatch_file and not home and not os.environ.get("AGENT_PET_HOME"):
+            dispatch_file = user_home / "AISys-Local/调度/数据.js"
         self.home = Path(home or os.environ.get("AGENT_PET_HOME") or user_home / ".agent-pet")
         self.codex_home = Path(codex_home or os.environ.get("AGENT_PET_CODEX_HOME") or user_home / ".codex")
         self.claude_home = Path(claude_home or os.environ.get("AGENT_PET_CLAUDE_HOME") or user_home / ".claude")
         self.chosen_desktop_home = desktop_home or os.environ.get("AGENT_PET_CLAUDE_DESKTOP_HOME")
         self.topic_labels = TopicLabels(self.home)
+        # Only the Mac app has a page for work items so far.
+        self.work_items = None if os.name == "nt" else WorkItems(self.home, dispatch_file)
+        self.work_error = None
         self.browser = {}
         self.lock = threading.Lock()
         saved = safe_json(self.home / "web-conversations.json")
@@ -770,11 +843,12 @@ class Collector:
                     task["lane"] = "running"
                 else:
                     answered_at = int(event.get("answer_revision") or 0)
-                    place(task, triage.judge({
+                    signals = {
                         "waiting": triage.waiting("permission prompt") if task["status"] == "waiting" else None,
                         "answered_at": answered_at,
                         "opened": event.get("answer_seen"),
-                    }, timestamp), answered_at)
+                    }
+                    place(task, triage.judge(signals, timestamp), answered_at, signals)
                 tasks.append(task)
         order = {"working": 0, "waiting": 1, "failed": 2, "unknown": 3, "idle": 4, "done": 5}
         tasks.sort(key=lambda task: (order.get(task["status"], 6), task["family"], task["title"]))
@@ -783,7 +857,23 @@ class Collector:
         self.topic_labels.attach(tasks, contexts)
         result = {"generated_at": iso_from_ms(timestamp), "tasks": tasks}
         atomic_json(self.home / "tasks.json", result)
+        self.write_work(timestamp, tasks)
         return result
+
+    def write_work(self, timestamp, tasks):
+        """Trouble with work items must never cost the user the list of conversations."""
+        if self.work_items is None:
+            return
+        try:
+            self.work_items.update(timestamp, tasks, codex_work_threads(self.codex_home, timestamp),
+                                   self.codex_home / "thread_history_1.sqlite", self.claude_home,
+                                   desktop_sessions(self.desktop_home), atomic_json)
+            self.work_error = None
+        except Exception as error:  # The transcripts belong to other apps and can change shape.
+            kind = "{}:{}".format(type(error).__name__, error.__traceback__.tb_lineno)
+            if kind != self.work_error:
+                print("Agent Pet work items skipped: " + kind, file=sys.stderr)
+            self.work_error = kind
 
 
 def make_handler(collector):

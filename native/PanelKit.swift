@@ -3,7 +3,19 @@ import SwiftUI
 // The parts every window is built from. Each part looks at the current theme and
 // draws itself in that style, so the windows only say what a part is for.
 
+private struct DeskReading: EnvironmentKey {
+    static let defaultValue = false
+}
+
+extension EnvironmentValues {
+    var deskReading: Bool {
+        get { self[DeskReading.self] }
+        set { self[DeskReading.self] = newValue }
+    }
+}
+
 struct PanelText: View {
+    @Environment(\.deskReading) private var reading
     @Environment(\.panelTheme) private var theme
     private let text: String
     private let bold: Bool
@@ -18,7 +30,14 @@ struct PanelText: View {
     }
 
     var body: some View {
-        if theme.style == .pixel {
+        if reading {
+            Text(text)
+                .font(.system(size: (bold ? 14 : 13) * scale, weight: bold ? .semibold : .regular))
+                .monospacedDigit()
+                .lineSpacing(3)
+                .lineLimit(limit)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if theme.style == .pixel {
             PixelText(text, bold: bold, scale: scale, limit: limit)
         } else {
             Text(text)
@@ -63,9 +82,9 @@ private struct PanelFrame: ViewModifier {
             } else {
                 let box = PanelBox(theme.style, role, themeID: theme.id), outline = theme.outline(role)
                 ZStack {
-                    if lifted && theme.id != "otto" { box.fill(theme.colors.ink.opacity(0.1)).offset(y: depth) }
+                    if lifted && theme.id != "otto" { box.fill(theme.colors.ink.opacity(0.06)).offset(y: depth * 0.65) }
                     box.fill(fill)
-                    box.strokeBorder(outline.color, style: StrokeStyle(lineWidth: outline.width, lineJoin: .round))
+                    box.strokeBorder(outline.color.opacity(0.65), style: StrokeStyle(lineWidth: min(outline.width, 0.9), lineJoin: .round))
                 }
             }
         }
@@ -361,5 +380,140 @@ struct PanelBurst: View {
                 context.fill(Path(ellipseIn: CGRect(x: x, y: y, width: size + 1, height: size + 1)), with: color)
             }
         }
+    }
+}
+
+// The speech bubble and the checklist share the cap height of the tab labels.
+// Draw whole two-point cells in the pixel theme. The other pets use ink outlines.
+struct DeskHeading: View {
+    @Environment(\.panelTheme) private var theme
+    let title: String
+    var body: some View {
+        if theme.style == .pixel {
+            PanelText(title, bold: true, limit: 1)
+        } else {
+            Text(title).font(theme.id == "otto" ? .system(size: 15, weight: .semibold)
+                                                 : .custom("STSongti-SC-Bold", size: 16))
+                .tracking(0.45).lineLimit(1)
+        }
+    }
+}
+
+struct DeskSymbol: View {
+    enum Kind { case conversation, checklist }
+    let kind: Kind
+    let selected: Bool
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+        Canvas { pen, _ in
+            let ink = selected ? theme.colors.ink : theme.colors.muted
+            let wash = selected ? (theme.frame?.accent ?? theme.colors.running) : theme.colors.paper
+            if theme.style == .pixel {
+                let rows = kind == .conversation ? [
+                    ".#######.", "#+++++++#", "#+++++++#", "#+#+#+#+#",
+                    "#+++++++#", "#+++++++#", ".##++###.", "..#+#....", "..##....."
+                ] : [
+                    "...###...", ".###.###.", ".#.###.#.", ".#+++++#.", ".#++++##.", ".##++#+#.", ".#+##++#.", ".#+++++#.", ".#######."
+                ]
+                for (y, row) in rows.enumerated() {
+                    for (x, cell) in row.enumerated() where cell != "." {
+                        let rect = CGRect(x: x * 2, y: y * 2, width: 2, height: 2)
+                        pen.fill(Path(rect), with: .color(cell == "#" ? ink : wash), style: FillStyle(antialiased: false))
+                    }
+                }
+                return
+            }
+            let stroke = StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round)
+            switch kind {
+            case .conversation:
+                var speech = Path()
+                speech.move(to: CGPoint(x: 4.6, y: 13.4))
+                speech.addCurve(to: CGPoint(x: 1.2, y: 7.9), control1: CGPoint(x: 2.4, y: 12.4), control2: CGPoint(x: 1.2, y: 10.9))
+                speech.addCurve(to: CGPoint(x: 9, y: 1.8), control1: CGPoint(x: 1.2, y: 3.8), control2: CGPoint(x: 4.2, y: 1.8))
+                speech.addCurve(to: CGPoint(x: 16.8, y: 8), control1: CGPoint(x: 14.2, y: 1.8), control2: CGPoint(x: 16.8, y: 4.2))
+                speech.addCurve(to: CGPoint(x: 8.5, y: 14.2), control1: CGPoint(x: 16.8, y: 12.1), control2: CGPoint(x: 13.4, y: 14.4))
+                speech.addQuadCurve(to: CGPoint(x: 4, y: 16.6), control: CGPoint(x: 6.4, y: 16.1))
+                speech.closeSubpath()
+                pen.fill(speech, with: .color(wash.opacity(0.62)))
+                pen.stroke(speech, with: .color(ink), style: stroke)
+                for x in [5.5, 9.0, 12.5] {
+                    pen.fill(Path(ellipseIn: CGRect(x: x - 0.95, y: 7.15, width: 1.9, height: 1.9)), with: .color(ink))
+                }
+            case .checklist:
+                let sheet = Path(roundedRect: CGRect(x: 2.7, y: 2.9, width: 12.6, height: 13.9), cornerRadius: 2.8)
+                let clip = Path(roundedRect: CGRect(x: 6, y: 1.2, width: 6, height: 3.6), cornerRadius: 1.6)
+                pen.fill(sheet, with: .color(theme.colors.card))
+                pen.stroke(sheet, with: .color(ink), style: stroke)
+                pen.fill(clip, with: .color(wash))
+                pen.stroke(clip, with: .color(ink), style: stroke)
+                var check = Path()
+                check.move(to: CGPoint(x: 5.9, y: 10.1))
+                check.addLine(to: CGPoint(x: 8.1, y: 12.4))
+                check.addLine(to: CGPoint(x: 12.2, y: 8.1))
+                pen.stroke(check, with: .color(ink), style: StrokeStyle(lineWidth: 1.95, lineCap: .round, lineJoin: .round))
+            }
+        }
+        .frame(width: 18, height: 18)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Only pair this mark with a numeric count. Phases have no implied percentage.
+struct DeskMeter: View {
+    let completed: Int
+    let total: Int
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+        if total > 0 && (0...total).contains(completed) {
+            Canvas { pen, size in
+                let pixel = theme.style == .pixel
+                let color = theme.id == "otto" ? theme.colors.ink : theme.colors.running
+                let outline = theme.colors.ink
+                let bounds = CGRect(origin: .zero, size: size)
+                let inset = bounds.insetBy(dx: pixel ? 2 : 1, dy: pixel ? 2 : 1)
+                let rail = pixel ? PixelBox().path(in: bounds) : Path(roundedRect: bounds, cornerRadius: size.height / 2)
+                let track = pixel ? Path(inset) : Path(roundedRect: inset, cornerRadius: inset.height / 2)
+                pen.fill(rail, with: .color(outline.opacity(pixel ? 1 : 0.36)))
+                pen.fill(track, with: .color(theme.colors.paper))
+                guard completed > 0 else { return }
+                pen.clip(to: track)
+                var fill = inset
+                fill.size.width = inset.width * CGFloat(completed) / CGFloat(total)
+                if pixel { fill.size.width = fill.width.rounded() }
+                pen.fill(Path(fill), with: .color(color))
+            }
+            .frame(width: 60, height: theme.style == .pixel ? 10 : 8)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
+// Let an unlinked row keep its contrast. Only an actionable title has a jump arrow.
+struct DeskLinkStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.65 : 1)
+    }
+}
+
+struct DeskFolder: View {
+    @Environment(\.panelTheme) private var theme
+
+    var body: some View {
+        Canvas { pen, _ in
+            let ink = theme.colors.ink, pixel = theme.style == .pixel
+            let tint = theme.id == "otto" ? theme.colors.desk : theme.colors.answers
+            let radius: CGFloat = pixel ? 0 : 2.2
+            let back = Path(roundedRect: CGRect(x: 1, y: 1, width: 7, height: 7), cornerRadius: radius)
+            let sheet = Path(roundedRect: CGRect(x: 1, y: 4, width: 15, height: 9), cornerRadius: radius)
+            let width: CGFloat = pixel ? 2 : 1.45
+            for part in [back, sheet] {
+                pen.fill(part, with: .color(tint))
+                pen.stroke(part, with: .color(ink), lineWidth: width)
+            }
+        }
+        .frame(width: 17, height: 14)
+        .accessibilityHidden(true)
     }
 }

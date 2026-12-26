@@ -95,6 +95,14 @@ enum ClaudeDesktopAX {
         })
     }
 
+    /// Claude's windows, for readers of other pages. Empty without permission; never brings one forward.
+    static func windows() -> [AXUIElement] {
+        guard AXIsProcessTrusted(),
+              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .first(where: { !$0.isTerminated }) else { return [] }
+        return Array(candidateWindows(of: AXUIElementCreateApplication(app.processIdentifier)).prefix(8))
+    }
+
     private static func candidateWindows(of application: AXUIElement) -> [AXUIElement] {
         var result: [AXUIElement] = []
         for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {

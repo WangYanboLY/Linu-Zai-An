@@ -23,16 +23,14 @@ struct Pet: Identifiable {
     let id: String
     let name: String
     let art: Art
-    // An explicit egg selection differs from the automatic keyboard/egg pair.
+    /// Nil follows task events. The gallery marks only an explicit choice.
     var chosenIcon: TaskIcon?
-    var preferredIcon: TaskIcon { chosenIcon ?? .quiet }
 
-    /// Only the artwork changes. Answer notifications still follow the actual event.
+    /// A manual choice changes the picture only. Counts, cues and notifications still follow events.
     func displayIcon(for status: TaskIcon) -> TaskIcon {
         guard case .status(let icons) = art else { return status }
-        if status == .quiet { return preferredIcon }
-        if status == .active { return chosenIcon ?? (icons.isOtto ? .quiet : .active) }
-        return status
+        if let chosenIcon { return chosenIcon }
+        return icons.isOtto && status == .active ? .quiet : status
     }
 
     var usesOwnArtwork: Bool {
@@ -178,52 +176,221 @@ private struct StatusPlayer: NSViewRepresentable {
 
 // MARK: What surrounds the pet
 
-/// Keep the three desktop counts the same size, even when the label reaches 99+.
-struct DesktopCounter: View {
+/// All three live counts share one small speech slip. The icons make them
+/// distinguishable without colour, and a quiet count always keeps its place.
+private struct DeskTab: Shape {
+    var pixel: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width, h = rect.height - 4
+        let x = (w / 2).rounded(.down)
+        var p = Path()
+        if pixel {
+            p.addLines([
+                CGPoint(x:4,y:0),CGPoint(x:w-4,y:0),CGPoint(x:w-4,y:2),CGPoint(x:w-2,y:2),
+                CGPoint(x:w-2,y:4),CGPoint(x:w,y:4),CGPoint(x:w,y:h-4),CGPoint(x:w-2,y:h-4),
+                CGPoint(x:w-2,y:h-2),CGPoint(x:w-4,y:h-2),CGPoint(x:w-4,y:h),
+                CGPoint(x:x+5,y:h),CGPoint(x:x+5,y:h+2),CGPoint(x:x+2,y:h+2),
+                CGPoint(x:x+2,y:h+4),CGPoint(x:x-2,y:h+4),CGPoint(x:x-2,y:h+2),
+                CGPoint(x:x-5,y:h+2),CGPoint(x:x-5,y:h),CGPoint(x:4,y:h),
+                CGPoint(x:4,y:h-2),CGPoint(x:2,y:h-2),CGPoint(x:2,y:h-4),
+                CGPoint(x:0,y:h-4),CGPoint(x:0,y:4),CGPoint(x:2,y:4),
+                CGPoint(x:2,y:2),CGPoint(x:4,y:2)])
+        } else {
+            let end = h / 2
+            p.move(to:CGPoint(x:end,y:0))
+            p.addLine(to:CGPoint(x:w-end,y:0))
+            p.addArc(center:CGPoint(x:w-end,y:end),radius:end,startAngle:.degrees(-90),
+                     endAngle:.degrees(90),clockwise:false)
+            p.addLine(to:CGPoint(x:x+6,y:h))
+            p.addCurve(to:CGPoint(x:x,y:h+4),control1:CGPoint(x:x+3,y:h),control2:CGPoint(x:x+2,y:h+4))
+            p.addCurve(to:CGPoint(x:x-6,y:h),control1:CGPoint(x:x-2,y:h+4),control2:CGPoint(x:x-3,y:h))
+            p.addLine(to:CGPoint(x:end,y:h))
+            p.addArc(center:CGPoint(x:end,y:end),radius:end,startAngle:.degrees(90),
+                     endAngle:.degrees(270),clockwise:false)
+        }
+        p.closeSubpath()
+        return p.offsetBy(dx:rect.minX,dy:rect.minY)
+    }
+}
+
+struct DesktopCounts: View {
+    let theme: PanelTheme
+    let count: (Lane) -> Int
+
+    private var pixel: Bool { theme.style == .pixel }
+    private var mono: Bool { theme.id == "otto" }
+    private var paper: Color { mono ? .white : PixelPet.edgeColor }
+    private var ink: Color {
+        if pixel { return PetSkin.ink }
+        if mono { return Color(hex: 0x232323) }
+        return Color(hex: theme.style == .pencil ? 0x604638 : 0x422D25)
+    }
+
+    /// 55 pt centres the bubble over the pet's face. At three digits, make
+    /// room for the leading keyline inside the 124 pt window.
+    var centre: CGFloat {
+        let content = Lane.allCases.reduce(CGFloat.zero) { $0 + DesktopCounter.width(for: count($1)) }
+        return max(55, ((content + 12) / 2).rounded(.up) + 2)
+    }
+
+    var body: some View {
+        let rim = DeskTab(pixel:pixel)
+        let line = StrokeStyle(lineWidth: pixel ? 2 : (mono ? 1 : 1.35), lineJoin: pixel ? .miter : .round)
+        HStack(spacing: 0) {
+            ForEach(Lane.allCases) { lane in
+                if lane != .running {
+                    Rectangle().fill(ink.opacity(pixel ? 0.4 : 0.22))
+                        .frame(width: pixel ? 1 : 0.75,height: 10)
+                        .accessibilityHidden(true)
+                }
+                DesktopCounter(lane: lane, count: count(lane), theme: theme, ink: ink)
+            }
+        }
+        .padding(.horizontal, pixel ? 4 : 5)
+        .frame(height:22)
+        .padding(.bottom,4)
+        .background {
+            rim.stroke(paper, style: StrokeStyle(lineWidth: pixel ? 4 : 3.2,
+                                                  lineJoin: pixel ? .miter : .round))
+            rim.fill(mono ? .white : Color(hex:0xFFFDF6))
+            if theme.style == .pencil {
+                Canvas { pen, size in
+                    var seed: UInt32 = 294
+                    func rough() -> CGFloat {
+                        seed = seed &* 1_664_525 &+ 1_013_904_223
+                        return CGFloat(seed >> 16) / 65_535
+                    }
+                    var specks = Path()
+                    for _ in 0..<225 {
+                        let x = rough() * size.width, y = rough() * 22
+                        specks.move(to: CGPoint(x:x, y:y))
+                        specks.addLine(to: CGPoint(x:x+0.8, y:y-0.6))
+                    }
+                    pen.stroke(specks, with: .color(ink.opacity(0.085)), lineWidth: 0.6)
+                }
+                .clipShape(rim)
+                .accessibilityHidden(true)
+            }
+            rim.stroke(style: line).fill(ink, style: FillStyle(antialiased: !pixel))
+        }
+        .accessibilityElement(children:.contain)
+    }
+}
+
+private struct DesktopCounter: View {
     let lane: Lane
     let count: Int
     let theme: PanelTheme
+    let ink: Color
+
+    private var label: String { count > 99 ? "99+" : String(count) }
+    private var pixel: Bool { theme.style == .pixel }
+    private var mono: Bool { theme.id == "otto" }
+    private var tint: Color {
+        if mono { return ink }
+        switch lane {
+        case .running: return Color(hex: pixel ? 0x5EB477 : 0x529473)
+        case .answers: return Color(hex: pixel ? 0xF4BB51 : 0xDAA152)
+        case .attention: return Color(hex: pixel ? 0xEA7050 : 0xD76D58)
+        }
+    }
+
+    static func width(for count: Int) -> CGFloat {
+        count > 99 ? 36 : (count > 9 ? 33 : 29)
+    }
 
     var body: some View {
-        let ink = theme.colors.laneInk
-        let mono = theme.id == "otto"
-        let inverted = mono && lane == .answers && count > 0
-        let fill = mono ? (inverted ? ink : Color.white) : theme.color(lane)
-        let text = inverted ? Color.white : (mono && count == 0 ? theme.colors.muted : ink)
-        let size: CGFloat = count > 99 ? 9.5 : (count > 9 ? 12 : 13)
-        ZStack {
-            if theme.style == .pixel {
-                Circle().fill(ink)
-                    .background { Circle().fill(PixelPet.edgeColor).padding(-1) }
-                    .offset(y: 1)
+        let quiet = count == 0
+        let width = Self.width(for: count)
+        HStack(spacing: pixel ? 3 : 2.5) {
+            if pixel {
+                pixelMark
+                pixelLabel
             } else {
-                Circle().fill(Color.black.opacity(0.15)).padding(-1.25).offset(y: 1)
+                drawnMark
+                Text(label)
+                    .font(.system(size: count > 99 ? 10 : 12,weight:.bold,design: mono ? .default : .rounded))
+                    .monospacedDigit().foregroundStyle(ink)
             }
-            Circle().fill(fill)
-                .background { Circle().fill(theme.style == .pixel ? PixelPet.edgeColor : .white).padding(-1) }
-                .overlay {
-                    if !mono && count == 0 { Circle().fill(.white.opacity(0.52)) }
-                    if !mono && theme.style != .pixel {
-                        Circle().fill(LinearGradient(colors: [.white.opacity(0.36), .white.opacity(0.04)],
-                                                     startPoint: .top, endPoint: .bottom))
-                    }
-                    if theme.style == .pixel {
-                        Circle().strokeBorder(ink, lineWidth: 1)
-                    } else {
-                        Circle().strokeBorder(ink.opacity(mono ? 0.48 : 0.36), lineWidth: 0.8)
+        }
+        .opacity(quiet ? 0.57 : 1)
+        .frame(width:width,height:22)
+        .contentShape(Rectangle())
+        .help("\(lane.title)：\(count)")
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("\(lane.title) \(count)")
+    }
+
+    private var drawnMark: some View {
+        Canvas { pen, _ in
+            let edge = StrokeStyle(lineWidth: 1.15, lineCap: .round, lineJoin: .round)
+            switch lane {
+            case .running:
+                var play = Path()
+                play.move(to:CGPoint(x:2.3,y:2))
+                play.addQuadCurve(to:CGPoint(x:4.4,y:1.35),control:CGPoint(x:2.6,y:0.3))
+                play.addLine(to:CGPoint(x:10.4,y:5.1))
+                play.addQuadCurve(to:CGPoint(x:10.4,y:6.9),control:CGPoint(x:11.7,y:6))
+                play.addLine(to:CGPoint(x:4.4,y:10.65))
+                play.addQuadCurve(to:CGPoint(x:2.3,y:10),control:CGPoint(x:2.6,y:11.7))
+                play.closeSubpath()
+                pen.fill(play,with:.color(tint))
+                pen.stroke(play,with:.color(ink),style:edge)
+            case .answers:
+                let body = Path(roundedRect:CGRect(x:0.5,y:2,width:11,height:8),cornerRadius:1.7)
+                pen.fill(body,with:.color(mono ? .white : tint.opacity(0.83)))
+                pen.stroke(body,with:.color(ink),style:edge)
+                var fold = Path()
+                fold.addLines([CGPoint(x:1.2,y:3),CGPoint(x:6,y:6.5),CGPoint(x:10.8,y:3)])
+                pen.stroke(fold,with:.color(ink),style:edge)
+            case .attention:
+                let badge = Path(ellipseIn:CGRect(x:0.5,y:0.5,width:11,height:11))
+                pen.fill(badge,with:.color(tint))
+                pen.stroke(badge,with:.color(ink),style:edge)
+                let mark: Color = mono ? .white : ink
+                pen.fill(Path(roundedRect:CGRect(x:5.15,y:2.35,width:1.7,height:4.3),cornerRadius:0.8),with:.color(mark))
+                pen.fill(Path(ellipseIn:CGRect(x:5.1,y:7.75,width:1.8,height:1.8)),with:.color(mark))
+            }
+        }.frame(width:12,height:12)
+    }
+
+    private var pixelMark: some View {
+        let rows: [String]
+        switch lane {
+        case .running: rows = ["##.....","#x##...","#xxx##.","#xxxxx#","#xxx##.","#x##...","##....."]
+        case .answers: rows = [".......","#######","##xxx##","#x###x#","#xxxxx#","#######","......."]
+        case .attention: rows = ["..###..",".#xxx#.","#xx#xx#","#xx#xx#","#xx#xx#","#xxxxx#","#xx#xx#",".#xxx#.","..###.."]
+        }
+        return Canvas { pen, _ in
+            for (y,row) in rows.enumerated() {
+                for (x,cell) in row.enumerated() where cell != "." {
+                    pen.fill(Path(CGRect(x:1.5 * CGFloat(x),y:1.5 * CGFloat(y),width:1.5,height:1.5)),
+                             with:.color(cell == "#" ? ink : tint),style:FillStyle(antialiased:false))
+                }
+            }
+        }.frame(width:10.5,height:CGFloat(rows.count)*1.5)
+    }
+
+    private static let glyphs: [Character:[UInt8]] = [
+        "0":[7,5,5,5,7], "1":[2,6,2,2,7], "2":[7,1,7,4,7], "3":[7,1,7,1,7],
+        "4":[5,5,7,1,1], "5":[7,4,7,1,7], "6":[7,4,7,5,7], "7":[7,1,2,2,2],
+        "8":[7,5,7,5,7], "9":[7,5,7,1,7], "+":[0,2,7,2,0]
+    ]
+
+    private var pixelLabel: some View {
+        let unit: CGFloat = count > 99 ? 1.5 : 2
+        return Canvas { pen, _ in
+            for (i,c) in label.enumerated() {
+                for (y,row) in (Self.glyphs[c] ?? []).enumerated() {
+                    for x in 0..<3 where row & (4 >> x) != 0 {
+                        let box = CGRect(x:CGFloat(i*4+x)*unit,y:CGFloat(y)*unit,width:unit,height:unit)
+                        pen.fill(Path(box),with:.color(ink),style:FillStyle(antialiased:false))
                     }
                 }
-            Text(count > 99 ? "99+" : "\(count)")
-                .font(.system(size: size, weight: .bold, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(text)
-                .lineLimit(1)
+            }
         }
-        .frame(width: 24, height: 24)
-        .padding(1)
-        .contentShape(Circle())
-        .help("\(lane.title)：\(count)")
-        .accessibilityLabel("\(lane.title) \(count)")
+        .frame(width:CGFloat(label.count*4-1)*unit,height:5*unit)
     }
 }
 
@@ -267,11 +434,13 @@ struct PetDream: View {
     let frame: Int
     let theme: PanelTheme
     private static let glyph = ["#####", "...#.", "..#..", ".#...", "#####"]
+    private static let pixelSpots: [(x: CGFloat, y: CGFloat, unit: CGFloat)] = [(0, 9, 1), (10, 5, 1.5), (22, 0, 2)]
     private static let spots: [(x: CGFloat, y: CGFloat, unit: CGFloat)] = [(1, 28, 1), (6, 16, 1.5), (12, 1, 2)]
 
     var body: some View {
         Canvas { context, _ in
-            for spot in Self.spots.prefix(frame) {
+            let positions = theme.style == .pixel ? Self.pixelSpots : Self.spots
+            for spot in positions.prefix(frame) {
                 if theme.style != .pixel {
                     let letter = Text("z").font(.custom("STYuanti-SC-Bold", size: spot.unit * 8.5))
                     for (x, y) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
@@ -293,6 +462,6 @@ struct PetDream: View {
                 context.fill(letter, with: .color(PetSkin.ink))
             }
         }
-        .frame(width: 25, height: 36)
+        .frame(width: theme.style == .pixel ? 36 : 25, height: 36)
     }
 }

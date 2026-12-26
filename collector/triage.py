@@ -55,6 +55,11 @@ def judge(signals, now):
     return "answers", "结果好了，等你看" if signals.get("ready") else finished(signals.get("took"))
 
 
+def certain(signals):
+    """Whether something was really requested or broke, rather than guessed from how an answer ends."""
+    return bool(signals.get("waiting") or signals.get("failed") or signals.get("needs"))
+
+
 def finished(took):
     minutes = int((took or 0) // 60_000)
     if minutes < 1:

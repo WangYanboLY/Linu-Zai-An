@@ -24,7 +24,10 @@ struct AgentTask: Decodable, Identifiable {
     let lane: Lane?
     /// Why it needs the user, in a few words.
     let reason: String?
+    /// Whether something was really requested or broke, rather than guessed from how an answer ends.
+    var needsYou: Bool? = nil
 
+    var needsUser: Bool { needsYou ?? (normalizedStatus == "waiting") }
     /// Changes with every new answer.
     var revision: String { answerRevision ?? updatedAt }
     var normalizedStatus: String { status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -86,6 +89,8 @@ final class TaskStore: ObservableObject {
     private var timer: Timer?
     private var collectorTasks: [AgentTask] = []
     private var desktopTasks: [AgentTask] = []
+    private var projectTasks: [AgentTask] = []
+    private var projectSince: [String: (status: String, at: String)] = [:]
     private var collectorHasSnapshot = false
     private var desktopScanInFlight = false
     private let desktopState = ClaudeDesktopTaskState()
@@ -137,9 +142,11 @@ final class TaskStore: ObservableObject {
         desktopScanInFlight = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let scan = ClaudeDesktopAX.scan()
+            let threads = ClaudeDesktopAX.windows().compactMap(ClaudeProjectThreadAX.scan)
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.desktopScanInFlight = false
+                self.applyProjectThreads(threads)
                 self.applyClaudeDesktop(scan)
             }
         }
@@ -163,6 +170,24 @@ final class TaskStore: ObservableObject {
         publishTasks()
     }
 
+    /// The project threads on screen. One without evidence of its state is only a link, in no lane.
+    private func applyProjectThreads(_ threads: [ClaudeProjectThread], now: Date = Date()) {
+        var next: [String: (status: String, at: String)] = [:]
+        projectTasks = threads.compactMap { thread in
+            let id = "claude-project:" + thread.link.threadID, status = thread.status ?? "unknown"
+            guard next[id] == nil else { return nil }
+            let earlier = projectSince[id]
+            let at = earlier?.status == status ? earlier!.at : ISO8601DateFormatter().string(from: now)
+            next[id] = (status, at)
+            return AgentTask(id: id, source: "Claude", familyId: id, family: "Claude Project",
+                             title: thread.title ?? "Claude Project 对话", topicLabel: nil, status: status, updatedAt: at,
+                             detail: "Claude Project", completed: nil, total: nil, url: thread.link.url, answerRevision: nil,
+                             lane: ["working": .running, "waiting": .attention][status],
+                             reason: status == "waiting" ? "在等你批准" : nil)
+        }
+        projectSince = next
+    }
+
     private func publishTasks() {
         let webIDs = Set(collectorTasks.compactMap { task -> String? in
             guard task.id.hasPrefix("web:claude:") else { return nil }
@@ -172,8 +197,8 @@ final class TaskStore: ObservableObject {
             guard let uuid = UUID(uuidString: String(task.id.dropFirst("claude-desktop:".count))) else { return true }
             return !webIDs.contains(uuid.uuidString.lowercased())
         }
-        tasks = collectorTasks + desktop
-        hasSnapshot = collectorHasSnapshot || !desktop.isEmpty
+        tasks = collectorTasks + desktop + projectTasks
+        hasSnapshot = collectorHasSnapshot || !desktop.isEmpty || !projectTasks.isEmpty
         message = tasks.isEmpty
             ? (collectorHasSnapshot ? "目前没有观察到任务。" : "等待任务数据。采集器尚未写入 tasks.json。")
             : ""

@@ -2,19 +2,144 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// 外观选择器两个入口的显隐规则。只读写 hiddenKey 一个键，不碰当前风格、宠物和其他设置。
+/// 类型不叫 MenuStyle，因为 SwiftUI 有同名协议。
+enum PetStyleMenu {
+    enum Entry {
+        case quick  // 桌面右键按钮
+        case full   // 系统菜单栏
+    }
+
+    struct TabAction: Equatable {
+        let title: String
+        let hides: Bool  // true 是点了就藏，false 是点了就显示
+    }
+
+    static let hiddenKey = "hiddenMenuStyles"
+    static let hideable = ["line", "pencil"]  // 线条、简笔彩铅
+    static let timerRowHeight: CGFloat = 42
+
+    /// 没有这个键，或值不是字符串数组，按两项都藏。空数组是两项都显示。其他 ID 忽略。
+    static func hidden(in defaults: UserDefaults = .standard) -> Set<String> {
+        guard let saved = defaults.object(forKey: hiddenKey) as? [String] else {
+            return Set(hideable)
+        }
+        return Set(saved).intersection(hideable)
+    }
+
+    /// 藏或显示一项，返回新的隐藏集合。不许藏的 ID 不写盘。
+    @discardableResult
+    static func set(_ id: String, hidden hide: Bool, in defaults: UserDefaults = .standard) -> Set<String> {
+        var ids = hidden(in: defaults)
+        guard hideable.contains(id) else { return ids }
+        if hide { ids.insert(id) } else { ids.remove(id) }
+        defaults.set(hideable.filter { ids.contains($0) }, forKey: hiddenKey)
+        return ids
+    }
+
+    /// 这个入口的标签，保持原顺序，用户自加的都在。
+    static func visibleIDs(_ all: [String], entry: Entry, hidden: Set<String>) -> [String] {
+        entry == .full ? all : all.filter { !hidden.contains($0) }
+    }
+
+    /// 现在显示哪一页：先看这次点过的标签，再看当前风格，都不可见就用第一个可见的，一个可见的都没有就留在当前风格。只算，不写。
+    static func page(browsing: String?, current: String, visible: [String]) -> String {
+        if let browsing = browsing, visible.contains(browsing) { return browsing }
+        if visible.contains(current) { return current }
+        return visible.first ?? current
+    }
+
+    /// 标签的右键项，只有一项。返回 nil 就不挂菜单。
+    static func tabAction(for id: String, hidden: Set<String>) -> TabAction? {
+        guard hideable.contains(id) else { return nil }
+        return hidden.contains(id)
+            ? TabAction(title: "在右键菜单显示", hides: false)
+            : TabAction(title: "从右键菜单隐藏", hides: true)
+    }
+
+    /// 自动收起时长这一行只在完整区出现。
+    static func showsTimer(_ entry: Entry) -> Bool {
+        entry == .full
+    }
+
+    /// full 传显示页原来的高度，474 或 302。
+    static func panelHeight(full: CGFloat, entry: Entry) -> CGFloat {
+        showsTimer(entry) ? full : full - timerRowHeight
+    }
+}
+
+/// 两个入口共用的一份状态，跟着面板只建一个。
+@MainActor
+final class PetStyleSession: ObservableObject {
+    @Published private(set) var entry = PetStyleMenu.Entry.full
+    @Published private(set) var hidden: Set<String>
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        hidden = PetStyleMenu.hidden(in: defaults)
+    }
+
+    /// 每次显示面板之前调一次。
+    func open(_ entry: PetStyleMenu.Entry) {
+        self.entry = entry
+        hidden = PetStyleMenu.hidden(in: defaults)
+    }
+
+    func set(_ id: String, hidden hide: Bool) {
+        hidden = PetStyleMenu.set(id, hidden: hide, in: defaults)
+    }
+
+
+    func visible(_ all: [PanelTheme]) -> [PanelTheme] {
+        let ids = Set(PetStyleMenu.visibleIDs(all.map(\.id), entry: entry, hidden: hidden))
+        return all.filter { ids.contains($0.id) }
+    }
+
+    // Tapping a tab already selects its theme. Only the fallback page is a preview.
+    func page(in all: [PanelTheme], current: PanelTheme, hiding ids: Set<String>? = nil) -> PanelTheme {
+        let visible = PetStyleMenu.visibleIDs(all.map(\.id), entry: entry, hidden: ids ?? hidden)
+        let id = PetStyleMenu.page(browsing: nil, current: current.id, visible: visible)
+        return all.first { $0.id == id } ?? current
+    }
+}
+
+private extension View {
+    /// 标签整块可右键，只有一项。不能隐藏的标签不挂菜单。
+    @MainActor @ViewBuilder
+    func petStyleTabMenu(_ id: String, _ session: PetStyleSession) -> some View {
+        if let action = PetStyleMenu.tabAction(for: id, hidden: session.hidden) {
+            contentShape(Rectangle())
+                .contextMenu {
+                    Button(action.title) { session.set(id, hidden: action.hides) }
+                }
+        } else {
+            self
+        }
+    }
+}
+
 /// Themes along the top, the chosen theme's pets below.
 struct LookPicker: View {
-    static let size = NSSize(width: 536, height: 432)
+    static let size = NSSize(width: 536, height: 474)
 
     /// A single pet's status pictures stand in one row.
-    static func size(for theme: PanelTheme) -> NSSize {
-        NSSize(width: size.width, height: theme.taskIcons == nil ? size.height : 260)
+    static func size(for theme: PanelTheme, entry: PetStyleMenu.Entry) -> NSSize {
+        let full = theme.taskIcons == nil ? size.height : 302
+        return NSSize(width: size.width, height: PetStyleMenu.panelHeight(full: full, entry: entry))
     }
 
     @ObservedObject var look: PetLook
+    @ObservedObject var stay: StayPreference
+    @ObservedObject var session: PetStyleSession
     let onQuit: () -> Void
 
-    private var theme: PanelTheme { look.panelTheme }
+    private var theme: PanelTheme {
+        let page = session.page(in: look.themes, current: look.theme)
+        return page.id == look.theme.id ? look.panelTheme : page
+    }
+
+    private var isCurrent: Bool { theme.id == look.theme.id }
 
     var body: some View {
         PanelWindow(theme: theme) {
@@ -32,15 +157,16 @@ struct LookPicker: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(theme.colors.paper)
                 .overlay(alignment: .top) { PanelRule() }
+                if PetStyleMenu.showsTimer(session.entry) { stayBar }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: Self.size(for: theme).width, height: Self.size(for: theme).height)
+        .frame(width: Self.size.width, height: Self.size(for: theme, entry: session.entry).height)
     }
 
     private var titleBar: some View {
         HStack {
-            PanelText(look.pet.name, bold: true, scale: 2, limit: 1)
+            PanelText(isCurrent ? look.pet.name : "选宠", bold: true, scale: 2, limit: 1)
                 .frame(maxWidth: theme.style == .honey ? 228 : nil, alignment: .leading)
                 .foregroundStyle(theme.colors.ink)
                 .padding(.horizontal, 10)
@@ -60,7 +186,7 @@ struct LookPicker: View {
 
     private var themes: some View {
         HStack(alignment: .bottom, spacing: 6) {
-            ForEach(look.themes) { option in
+            ForEach(session.visible(look.themes)) { option in
                 let selected = option.id == theme.id
                 Button { look.choose(option) } label: {
                     PanelText(option.name, bold: true, limit: 1)
@@ -71,6 +197,7 @@ struct LookPicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .petStyleTabMenu(option.id, session)
                 .padding(.bottom, selected ? -2 : 0)
                 .zIndex(selected ? 1 : 0)
                 .accessibilityAddTraits(selected ? .isSelected : [])
@@ -81,13 +208,36 @@ struct LookPicker: View {
         .zIndex(1)
     }
 
+    /// How long the panel stays once the pointer has left it.
+    private var stayBar: some View {
+        HStack(spacing: 6) {
+            PanelText("离开后收起", bold: true, limit: 1).foregroundStyle(theme.colors.ink).fixedSize()
+            Spacer(minLength: 8)
+            ForEach(StayLimit.allCases) { option in
+                let selected = option == stay.limit
+                Button { stay.choose(option) } label: {
+                    PanelText(option.title, bold: selected, limit: 1)
+                        .frame(width: 62, height: 24)
+                }
+                .buttonStyle(PanelButtonStyle(fill: selected ? theme.colors.running : nil,
+                                              ink: selected ? theme.colors.laneInk : nil, sunken: selected))
+                .accessibilityLabel(option == .never ? "不自动收起" : "离开 \(option.title)后收起")
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        // Clear of the folded corner and the curved lower rim.
+        .padding(.leading, 20).padding(.trailing, 24).padding(.bottom, 4)
+        .frame(height: PetStyleMenu.timerRowHeight)
+        .overlay(alignment: .top) { PanelRule() }
+    }
+
     private var pets: some View {
         let isCrowd = theme.pets.count > 9
         let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: isCrowd ? 6 : 3)
         return LazyVGrid(columns: columns, spacing: 8) {
             ForEach(theme.pets) { pet in
-                let selected = pet.id == look.pet.id
-                Button { look.choose(pet) } label: {
+                let selected = isCurrent && pet.id == look.pet.id
+                Button { look.choose(pet, in: theme) } label: {
                     PetFigure(pet: pet, scale: isCrowd ? 0.5714 : 0.96)
                         .frame(maxWidth: .infinity)
                         .frame(height: isCrowd ? 66 : 94)
@@ -105,7 +255,7 @@ struct LookPicker: View {
         let side: CGFloat = 90
         return HStack(spacing: 8) {
             ForEach(icons.options, id: \.self) { icon in
-                let selected = look.pet.preferredIcon == icon
+                let selected = look.pet.chosenIcon == icon
                 Button { look.chooseDefault(icon) } label: {
                     TaskPicture(icons: icons, status: icon)
                         .frame(width: side, height: side)
@@ -115,7 +265,7 @@ struct LookPicker: View {
                 }
                 .buttonStyle(PetSpot(selected: selected))
                 .accessibilityLabel(icons.name(for: icon))
-                .accessibilityHint("设为常态")
+                .accessibilityHint("固定显示，右键可恢复自动切换")
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
@@ -277,52 +427,82 @@ final class LookMenu: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private let look: PetLook
     private let panel: NSPanel
+    private let session: PetStyleSession
     private var clickMonitors: [Any] = []
+    private var dismissal = PickerDismissal()
     private var themeChange: AnyCancellable?
 
     var isOpen: Bool { panel.isVisible }
 
-    init(look: PetLook, panel: NSPanel, onQuit: @escaping () -> Void) {
+    init(look: PetLook, stay: StayPreference, panel: NSPanel, defaults: UserDefaults = .standard,
+         onQuit: @escaping () -> Void) {
         self.look = look
         self.panel = panel
+        session = PetStyleSession(defaults: defaults)
         super.init()
-        panel.contentView = NSHostingView(rootView: LookPicker(look: look, onQuit: onQuit))
+        panel.contentView = NSHostingView(rootView: LookPicker(look: look, stay: stay, session: session, onQuit: onQuit))
         item.button?.image = Self.icon
         item.button?.toolTip = "Agent Pet"
         item.button?.setAccessibilityLabel("Agent Pet 皮肤和主题")
         item.button?.target = self
         item.button?.action = #selector(toggleBelowIcon)
         // A shorter page ends higher up, so the tabs stay where they are.
-        themeChange = look.$theme.sink { [weak self] theme in
+        themeChange = look.$theme.combineLatest(session.$hidden).sink { [weak self] theme, hidden in
             guard let self, self.isOpen else { return }
-            let size = LookPicker.size(for: theme), frame = self.panel.frame
+            // Published values arrive just before the stored properties change.
+            let page = self.session.page(in: self.look.themes, current: theme, hiding: hidden)
+            self.updateShadow(for: page)
+            let size = LookPicker.size(for: page, entry: self.session.entry), frame = self.panel.frame
             guard size != frame.size else { return }
             self.place(at: NSPoint(x: frame.minX, y: frame.maxY - size.height), size: size, on: self.panel.screen)
         }
     }
 
+    private var page: PanelTheme { session.page(in: look.themes, current: look.theme) }
+    private var pickerSize: NSSize { LookPicker.size(for: page, entry: session.entry) }
+
+    private func updateShadow(for page: PanelTheme) {
+        panel.hasShadow = page.style != .pixel
+        panel.invalidateShadow()
+    }
+
     @objc private func toggleBelowIcon() {
-        if isOpen { close(); return }
+        if isOpen && session.entry == .full { close(); return }
         guard let button = item.button, let window = button.window else { return }
         let icon = window.convertToScreen(button.convert(button.bounds, to: nil))
+        session.open(.full)
         look.reloadThemes()
-        let size = LookPicker.size(for: look.theme)
+        let size = pickerSize
         open(at: NSPoint(x: icon.midX - size.width / 2, y: icon.minY - size.height - 4), on: window.screen)
     }
 
-    /// Opens on whichever side of the pet has room, standing on the same ground.
-    func toggle(beside pet: NSRect) {
-        if isOpen { close(); return }
+    /// Opens on whichever side of the pet has room, standing on the same ground. A panel that stays open is
+    /// left uncovered where the screen allows it; otherwise the picker lies on top.
+    func toggle(beside pet: NSRect, avoiding others: [NSRect] = []) {
+        if isOpen && session.entry == .quick { close(); return }
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp,
+           dismissal.isSamePress(in: event.windowNumber, at: event.locationInWindow) { return }
+        session.open(.quick)
         look.reloadThemes()
         let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: pet.midX, y: pet.midY)) }
         let width = LookPicker.size.width
         let fitsRight = pet.maxX + 8 + width <= (screen ?? NSScreen.main)?.visibleFrame.maxX ?? .infinity
-        open(at: NSPoint(x: fitsRight ? pet.maxX + 8 : pet.minX - width - 8, y: pet.minY), on: screen)
+        let usual = NSRect(origin: NSPoint(x: fitsRight ? pet.maxX + 8 : pet.minX - width - 8, y: pet.minY),
+                           size: pickerSize)
+        guard others.count > 1, let visible = (screen ?? NSScreen.main)?.visibleFrame else {
+            open(at: usual.origin, on: screen)
+            return
+        }
+        open(at: PetPlacement.window(size: usual.size, anchor: pet, avoiding: others,
+                                     order: fitsRight ? [.right, .left, .above, .below] : [.left, .right, .above, .below],
+                                     visible: visible).origin, on: screen)
     }
 
     private func open(at origin: NSPoint, on screen: NSScreen?) {
-        place(at: origin, size: LookPicker.size(for: look.theme), on: screen)
+        place(at: origin, size: pickerSize, on: screen)
+        updateShadow(for: page)
         panel.orderFrontRegardless()
+        guard clickMonitors.isEmpty else { return }
         clickMonitors = [
             NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
                 Task { @MainActor in self?.close() }
@@ -336,7 +516,10 @@ final class LookMenu: NSObject {
                 }
                 // A control-click on the pet opens or closes the picker by itself.
                 if !event.modifierFlags.contains(.control), event.window !== self.panel,
-                   event.window !== self.item.button?.window { self.close() }
+                   event.window !== self.item.button?.window {
+                    self.close()
+                    self.dismissal.closed(byPressIn: event.windowNumber, at: event.locationInWindow)
+                }
                 return event
             }
         ].compactMap { $0 }

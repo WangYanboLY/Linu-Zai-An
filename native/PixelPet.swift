@@ -29,6 +29,7 @@ struct PetSkin: Identifiable {
     let name: String
     let awake: [Block]
     let asleep: [Block]
+    let smiling: [Block]
     /// Row by row, for turning one pet into another.
     let cells: [Color?]
     /// The row that folds away when the pet breathes out.
@@ -46,10 +47,11 @@ struct PetSkin: Identifiable {
         let palette = colors.mapValues { Color(hex: $0) }.merging(["#": Self.ink]) { color, _ in color }
         cells = grid.flatMap { $0.map { palette[$0] } }
         awake = Self.blocks(grid, palette)
+        smiling = Self.blocks(eyes.map { Self.close($0, in: grid, smiling: true) } ?? grid, palette)
         asleep = Self.blocks(eyes.map { Self.close($0, in: grid) } ?? grid, palette)
     }
 
-    private static func close(_ eyes: Eyes, in grid: [[Character]]) -> [[Character]] {
+    private static func close(_ eyes: Eyes, in grid: [[Character]], smiling: Bool = false) -> [[Character]] {
         var closed = grid
         let right = eyes.right ?? 28 - eyes.column - eyes.width
         for (start, isLeft) in [(eyes.column, true), (right, false)] {
@@ -59,6 +61,16 @@ struct PetSkin: Identifiable {
                 let fill = eyes.fill ?? beside.first { $0 != "#" } ?? "#"
                 for column in start..<end {
                     closed[row][column] = row == eyes.row + eyes.height - 1 ? eyes.lid : fill
+                }
+            }
+            if smiling && eyes.height >= 2 {
+                let baseline = eyes.row + eyes.height - 1
+                for column in start..<end {
+                    closed[baseline][column] = closed[baseline - 1][column]
+                    closed[baseline - 1][column] = eyes.lid
+                }
+                for column in [start - 1, end] where grid[baseline][column] != " " {
+                    closed[baseline][column] = eyes.lid
                 }
             }
         }
@@ -121,7 +133,7 @@ struct PixelPet: View {
 
     private var blocks: [PetSkin.Block] {
         guard let morph, morph.step < Self.morphSteps else {
-            let blocks = pose.eyesClosed || pose.asleep ? skin.asleep : skin.awake
+            let blocks = pose.asleep ? skin.asleep : (pose.happy ? skin.smiling : (pose.eyesClosed ? skin.asleep : skin.awake))
             guard pose.bent else { return blocks }
             return blocks.compactMap { block in
                 if block.row == skin.bend { return nil }

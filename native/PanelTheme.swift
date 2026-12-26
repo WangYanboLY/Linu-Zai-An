@@ -79,6 +79,20 @@ struct PanelTheme: Identifiable {
         let laneInk: Color
     }
 
+    /// Soften large surfaces without changing the pet's colours in the picker.
+    var stationery: Self {
+        guard id != "otto" else { return self }
+        var panel = self
+        let wash = NSColor(colors.desk).usingColorSpace(.sRGB)?
+            .blended(withFraction: 0.47, of: NSColor(Color(hex: 0xE0DCD3)))
+        let dark = style == .pixel ? Color(hex: 0x34332F) : Color(hex: 0x303D3A)
+        panel.colors = Colors(desk: wash.map { Color(nsColor: $0) } ?? colors.desk,
+            paper: Color(hex: 0xF6F3EB), card: Color(hex: 0xFFFDF8),
+            ink: dark, muted: Color(hex: 0x586663), running: Color(hex: 0xA5C1AC),
+            answers: Color(hex: 0xE1C38E), attention: Color(hex: 0xDB9B87), laneInk: dark)
+        return panel
+    }
+
     func framed(for pet: Pet) -> Self {
         guard let frame = PetFrame.find(theme: id, pet: pet.id) else { return self }
         var panel = self
