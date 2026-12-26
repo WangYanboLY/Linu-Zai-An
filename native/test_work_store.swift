@@ -131,6 +131,51 @@ struct WorkStoreTests {
         var overview = Overview(tasks: tasks, work: store, inbox: AnswerInbox(), resolutions: resolutions)
         precondition(overview.count(.running) == 1 && overview.count(.answers) == 1 && overview.count(.attention) == 2)
         precondition(Set(overview.recentAnswers.map(\.id)) == ["codex:test-answer", "codex:guess"])
+
+        // 猫头信封与“最近回答”同源。读态写进临时域，不碰真实记录。
+        do {
+            let suite = "agent-pet-test-" + UUID().uuidString
+            let defaults = UserDefaults(suiteName: suite)!
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let inbox = AnswerInbox(defaults: defaults)
+            let overview = { (items: [AgentTask], inbox: AnswerInbox) -> Overview in
+                Overview(tasks: items, work: store, inbox: inbox, resolutions: resolutions)
+            }
+
+            let first = overview(tasks, inbox)
+            let running = first.count(.running), delivered = first.count(.answers), waiting = first.count(.attention)
+            precondition(first.badgeCount(.answers) == 2 && first.recentAnswers.count == 2, "未展开的信封应等于列表行数")
+            precondition(first.badgeCount(.running) == running && first.badgeCount(.attention) == waiting, "另外两个图标应沿用任务口径")
+            precondition(Lane.answers.badgeTitle == "最近回答" && Lane.running.badgeTitle == Lane.running.title, "只有信封换名称")
+
+            // 上游已去掉 lane 的子项不计入
+            let child = task("codex:test-child", status: "done", lane: nil)
+            precondition(overview(tasks + [child], inbox).badgeCount(.answers) == 2, "子项不应计入信封")
+
+            inbox.markRead([tasks[1]])
+            precondition(overview(tasks, inbox).badgeCount(.answers) == 1, "读一条普通回答后应剩一条")
+            inbox.markRead([tasks[2]])
+            precondition(overview(tasks, inbox).badgeCount(.answers) == 0, "软 attention 读过后应归零")
+
+            // 运行中和真提问写不进读态；重开后只剩交付，信封仍为 0
+            inbox.markRead([tasks[0], tasks[3]])
+            let reopened = AnswerInbox(defaults: defaults)
+            let last = overview(tasks, reopened)
+            precondition(last.badgeCount(.answers) == 0 && last.recentAnswers.isEmpty && delivered > 0, "只剩交付时信封应为 0")
+            precondition(last.count(.running) == running && last.count(.answers) == delivered && last.count(.attention) == waiting, "其他计数不应变化")
+            precondition(!reopened.isRead(tasks[0]) && !reopened.isRead(tasks[3]), "运行中和真提问不应标成已读")
+
+            // 真提问与已读回答同 id、同版本，也不能被读态盖掉
+            let question = task(tasks[1].id, status: tasks[1].status, lane: .attention, needsYou: true)
+            precondition(question.revision == tasks[1].revision && reopened.isRead(tasks[1]) && !reopened.isRead(question), "真提问不应被旧读态盖掉")
+
+            // 同 id 的新回答要重新出现
+            let next = AgentTask(id: tasks[1].id, source: tasks[1].source, familyId: tasks[1].id, family: tasks[1].id,
+                                 title: tasks[1].id, topicLabel: nil, status: tasks[1].status, updatedAt: time(60),
+                                 detail: nil, completed: nil, total: nil, url: nil, answerRevision: "next-answer",
+                                 lane: .answers, reason: nil, needsYou: nil)
+            precondition(overview([tasks[0], next, tasks[2], tasks[3]], reopened).badgeCount(.answers) == 1, "新回答应重新计入")
+        }
         overview = Overview(tasks: [tasks[1], tasks[2]], work: WorkStore(directory: folder.appendingPathComponent("none")),
                             inbox: AnswerInbox(), resolutions: resolutions)
         precondition(Lane.allCases.allSatisfy { overview.count($0) == 0 } && overview.taskIcon == .quiet)

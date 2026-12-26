@@ -232,22 +232,136 @@ struct PetInteractionTests {
         menu.open(.full)
         precondition(menu.visible(all).count == all.count && menu.page(in: all, current: look.theme).id == "line")
         precondition(LookPicker.size(for: look.theme, entry: menu.entry).height == 474)
-        menu.set("line", hidden: false)
+        let fullIDs = all.map(\.id)
+        menu.open(.full)
+        menu.set("line", hidden: false, all: fullIDs)
         menu.open(.quick)
-        precondition(menu.visible(all).map(\.id) == ["pixel", "line", "pictures/line"])
-        menu.set("pencil", hidden: false)
+        precondition(PetStyleMenu.visibleIDs(fullIDs, entry: menu.entry, hidden: menu.hidden) == ["pixel", "line", "pictures/line"], "在菜单栏恢复线条后，右键菜单应出现它")
+        menu.set("pencil", hidden: false, all: fullIDs)
         let reopened = PetStyleSession(defaults: prefs)
         reopened.open(.quick)
-        precondition(reopened.hidden.isEmpty)
-        reopened.set("line", hidden: true)
-        reopened.set("pictures/line", hidden: true)
-        precondition(reopened.hidden == ["line"] && look.key == initial)
+        precondition(reopened.hidden.isEmpty, "两款都恢复后，重开应没有隐藏项")
+        reopened.set("line", hidden: true, all: fullIDs)
+        reopened.set("pictures/line", hidden: true, all: fullIDs)
+        precondition(reopened.hidden == ["line", "pictures/line"], "自带和自加的主题都应能藏")
+        precondition(look.key == initial, "隐藏标签不应改动选中的主题")
         let visible = reopened.page(in: all, current: look.theme)
         look.choose(visible.pets[0], in: visible)
         precondition(look.theme.id == "pixel" && look.pet.id == visible.pets[0].id)
         precondition(PetLook(defaults: prefs, loadThemes: { all }).key == look.key)
         look.choose(all[1])
         precondition(look.key == initial)
+
+        // 每款主题都能藏起和恢复，最后一款藏不掉；用单独的偏好域
+        do {
+            let suite = "pet-style-test-" + UUID().uuidString
+            let own = UserDefaults(suiteName: suite)!
+            defer { own.removePersistentDomain(forName: suite) }
+            let key = PetStyleMenu.hiddenKey
+            let full = ["pixel", "line", "pencil", "nai", "otto", "pictures/line"]
+            let entries: [PetStyleMenu.Entry] = [.quick, .full]
+            let session = PetStyleSession(defaults: own)
+            let load = { (saved: Any?) -> Void in
+                own.set(saved, forKey: key)
+                session.open(.quick)
+            }
+            let quick = { (ids: [String]) -> [String] in
+                PetStyleMenu.visibleIDs(ids, entry: .quick, hidden: session.hidden)
+            }
+            let hides = { (id: String, ids: [String]) -> Bool? in
+                PetStyleMenu.tabAction(for: id, all: ids, hidden: session.hidden)?.hides
+            }
+            own.set("keep", forKey: "unrelated")
+
+            // 旧值：缺失或不是字符串数组用默认，空、单、双项原样
+            let broken: [Any?] = [nil, 7, "line", ["line", 3] as [Any]]
+            for saved in broken {
+                load(saved)
+                precondition(session.hidden == ["line", "pencil"], "缺失或损坏时应只藏线条和简笔彩铅")
+            }
+            for saved in [[], ["line"], ["pencil"], ["line", "pencil"]] as [[String]] {
+                let expected = full.filter { !saved.contains($0) }
+                load(saved)
+                precondition(session.hidden == Set(saved), "旧值应原样读出")
+                precondition(quick(full) == expected, "旧值应原样生效")
+            }
+
+            // 两个入口里逐款藏起、恢复；菜单栏始终列全部
+            for entry in entries {
+                for id in full {
+                    let others = full.filter { $0 != id }
+                    load([String]())
+                    session.open(entry)
+                    precondition(hides(id, full) == true, "每款都应能藏")
+                    session.set(id, hidden: true, all: full)
+                    precondition(session.hidden == [id], "应只藏这一款")
+                    precondition(quick(full) == others, "右键菜单应只少这一款")
+                    precondition(hides(id, full) == false, "藏起后应能恢复")
+                    precondition(PetStyleMenu.visibleIDs(full, entry: .full, hidden: session.hidden) == full, "菜单栏应列全部")
+                    session.set(id, hidden: false, all: full)
+                    precondition(session.hidden.isEmpty, "应能单独恢复")
+                }
+            }
+
+            // 每款分别只剩一款：两个入口都没有隐藏动作，过期动作写不进去，重开不变
+            for last in full {
+                let others = full.filter { $0 != last }
+                load([String]())
+                for id in others { session.set(id, hidden: true, all: full) }
+                for entry in entries {
+                    session.open(entry)
+                    precondition(hides(last, full) == nil, "最后一款不应有隐藏动作")
+                    session.set(last, hidden: true, all: full)
+                    precondition(quick(full) == [last], "过期动作不应藏掉最后一款")
+                    precondition(own.stringArray(forKey: key) == others.sorted(), "被拒的动作不应改偏好")
+                }
+                let again = PetStyleSession(defaults: own)
+                again.open(.quick)
+                precondition(again.hidden == Set(others), "重开后应保持原样")
+                for id in others { session.set(id, hidden: false, all: full) }
+                precondition(session.hidden.isEmpty, "其余各款都应能恢复")
+            }
+
+            // 另一处先藏了一款，这边的旧动作要按最新偏好复查
+            load(["line", "pencil", "nai", "otto"])
+            let stale = PetStyleSession(defaults: own)
+            stale.open(.full)
+            session.set("pixel", hidden: true, all: full)
+            stale.set("pictures/line", hidden: true, all: full)
+            precondition(stale.hidden == session.hidden, "被拒后应同步到最新偏好")
+            precondition(quick(full) == ["pictures/line"], "最后一款应留下")
+
+            // 唯一可见的主题卸载：露出第一款但不写偏好，装回后照旧
+            let rest = full.filter { $0 != "pictures/line" }
+            let before = own.stringArray(forKey: key)
+            precondition(quick(rest) == ["pixel"], "应露出第一款")
+            precondition(hides("pixel", rest) == nil, "兜底的一款不应有动作")
+            precondition(hides("line", rest) == false, "其余各款应能恢复")
+            session.set("pixel", hidden: true, all: rest)
+            session.set("pictures/line", hidden: true, all: rest)
+            precondition(own.stringArray(forKey: key) == before, "兜底和不在场的主题都不应写入偏好")
+            precondition(quick(full) == ["pictures/line"], "装回后应照旧")
+            session.set("nai", hidden: false, all: rest)
+            precondition(quick(rest) == ["pixel", "nai"], "恢复别款时兜底的一款应留下")
+            precondition(quick(full + ["pictures/new"]) == ["pixel", "nai", "pictures/line", "pictures/new"], "装回和新加的主题应直接可见")
+
+            // 全部被藏的坏值：露第一款，恢复别款后两款都在
+            load(full)
+            precondition(quick(full) == ["pixel"], "全藏时应露出第一款")
+            precondition(hides("pixel", full) == nil, "全藏时第一款不应有动作")
+            session.set("otto", hidden: false, all: full)
+            precondition(quick(full) == ["pixel", "otto"], "恢复别款不应让第一款消失")
+
+            // 不在场的主题不占可见数，偏好保留；同一 id 只算一款
+            load(["line", "pictures/away"])
+            session.set("nai", hidden: true, all: full)
+            precondition(session.hidden == ["line", "nai", "pictures/away"], "不在场主题的偏好应保留")
+            precondition(hides("pixel", ["pixel", "line"]) == nil, "不在场的主题不应算作可见")
+            precondition(PetStyleMenu.tabAction(for: "pixel", all: ["pixel", "pixel"], hidden: []) == nil, "同一 id 应只算一款")
+
+            precondition(own.string(forKey: "unrelated") == "keep", "其他偏好不应变化")
+            precondition(look.key == initial, "选中的主题不应变化")
+        }
     }
 
     static func textInUse() {

@@ -545,7 +545,7 @@ struct DashboardView: View {
 
     /// Ticking an answer marks it read; ticking anything else files the task under 已处理.
     private func tick(_ task: AgentTask) {
-        if task.lane == .answers {
+        if task.isRecentAnswer {
             inbox.markRead([task])
         } else {
             guard resolve(task) else { return }

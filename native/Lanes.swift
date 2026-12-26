@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The three things the pet counts. A lane has the same color and the same number
-/// above the pet and in the panel.
+/// 运行、回答、待人判断三类，猫头三个图标各对一类。
+/// title 用于任务口径；猫头信封数的是最近回答，名称取 badgeTitle。
 enum Lane: String, CaseIterable, Identifiable, Decodable {
     case running
     case answers
@@ -17,6 +17,9 @@ enum Lane: String, CaseIterable, Identifiable, Decodable {
         }
     }
 
+
+    /// 猫头图标的名称。信封数的是最近回答，不是任务交件。
+    var badgeTitle: String { self == .answers ? "最近回答" : title }
     var emptyMessage: String {
         switch self {
         case .running: return "没有正在跑的对话"
@@ -27,6 +30,11 @@ enum Lane: String, CaseIterable, Identifiable, Decodable {
 }
 
 extension AgentTask {
+    /// 最近回答：普通回答，加上只是猜测要人看、并没有真正提问的 attention。
+    var isRecentAnswer: Bool {
+        lane == .answers || (lane == .attention && !needsUser)
+    }
+
     @MainActor
     func isVisible(inbox: AnswerInbox, resolutions: ManualResolutionStore) -> Bool {
         SourceCategory.allCases.contains { $0.includes(source) }
@@ -34,8 +42,8 @@ extension AgentTask {
     }
 }
 
-/// What each lane holds right now. The pet and the panel both read this.
-/// An answer that merely ended is kept as history and counts nowhere.
+/// 猫头和点猫后的面板共用的一份快照。
+/// count 是任务口径，answers 数任务交件；badgeCount 供猫头用，信封数 recentAnswers。
 struct Overview {
     private let lanes: [Lane: [AgentTask]]
     /// Finished work and results the user has not looked at yet.
@@ -56,7 +64,7 @@ struct Overview {
             return asking.filter { $0.concerns(task.id) }.count < 2 || work.requests(in: task.id).isEmpty
         }
         lanes = [.running: open.filter { $0.lane == .running }, .attention: waiting]
-        recentAnswers = open.filter { $0.lane == .answers || ($0.lane == .attention && !$0.needsUser) }
+        recentAnswers = open.filter { $0.isRecentAnswer }
         let listed = Set(waiting.map { WorkLink.canonical($0.id) })
         results = pending.filter(\.isResult)
         requests = pending.filter { event in
@@ -76,6 +84,11 @@ struct Overview {
         case .answers: return results.count
         case .attention: return items(lane).count + requests.count
         }
+    }
+
+    /// 猫头图标上的数。信封与点猫后的列表同取 recentAnswers，其余沿用任务口径。
+    func badgeCount(_ lane: Lane) -> Int {
+        lane == .answers ? recentAnswers.count : count(lane)
     }
 }
 

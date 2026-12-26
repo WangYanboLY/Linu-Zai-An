@@ -8,18 +8,22 @@ final class AnswerInbox: ObservableObject {
     @Published private var read: [String: String]
     private static let key = "readAnswers"
 
-    init() {
-        read = UserDefaults.standard.dictionary(forKey: Self.key) as? [String: String] ?? [:]
+    private let defaults: UserDefaults
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        read = defaults.dictionary(forKey: Self.key) as? [String: String] ?? [:]
     }
 
+    /// 真提问不算回答，即使 id 和版本与读过的回答相同，也不会被当成已读。
     func isRead(_ task: AgentTask) -> Bool {
-        task.lane == .answers && read[task.id] == task.revision
+        task.isRecentAnswer && read[task.id] == task.revision
     }
 
     func markRead(_ tasks: [AgentTask]) {
-        for task in tasks where task.lane == .answers {
+        for task in tasks where task.isRecentAnswer {
             read[task.id] = task.revision
         }
-        UserDefaults.standard.set(read, forKey: Self.key)
+        defaults.set(read, forKey: Self.key)
     }
 }

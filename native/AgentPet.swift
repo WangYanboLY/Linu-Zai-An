@@ -42,7 +42,7 @@ private struct PetView: View {
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Agent Pet，" + Lane.allCases.map { "\($0.title) \(overview.count($0))" }.joined(separator: "，"))
+        .accessibilityLabel("Agent Pet，" + Lane.allCases.map { "\($0.badgeTitle) \(overview.badgeCount($0))" }.joined(separator: "，"))
         .accessibilityValue(entrance.state.isPinned ? "已展开，已固定" : (isSelected ? "已展开" : "已收起"))
         .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
         .accessibilityAction(.default, onPress)
@@ -51,7 +51,7 @@ private struct PetView: View {
     }
 
     private func badges(_ overview: Overview) -> some View {
-        let strip = DesktopCounts(theme: look.panelTheme, count: { overview.count($0) })
+        let strip = DesktopCounts(theme: look.panelTheme, count: { overview.badgeCount($0) })
         return strip.position(x: strip.centre, y: 18)
     }
 

@@ -317,9 +317,9 @@ private struct DesktopCounter: View {
         .opacity(quiet ? 0.57 : 1)
         .frame(width:width,height:22)
         .contentShape(Rectangle())
-        .help("\(lane.title)：\(count)")
+        .help("\(lane.badgeTitle)：\(count)")
         .accessibilityElement(children:.ignore)
-        .accessibilityLabel("\(lane.title) \(count)")
+        .accessibilityLabel("\(lane.badgeTitle) \(count)")
     }
 
     private var drawnMark: some View {

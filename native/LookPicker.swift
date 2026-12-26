@@ -16,30 +16,30 @@ enum PetStyleMenu {
     }
 
     static let hiddenKey = "hiddenMenuStyles"
-    static let hideable = ["line", "pencil"]  // 线条、简笔彩铅
+    static let defaultHidden: Set<String> = ["line", "pencil"]
     static let timerRowHeight: CGFloat = 42
 
-    /// 没有这个键，或值不是字符串数组，按两项都藏。空数组是两项都显示。其他 ID 忽略。
+    /// 用户藏起的主题 id，不在场的主题也留着。没存过或存坏了，就只藏默认两款。
     static func hidden(in defaults: UserDefaults = .standard) -> Set<String> {
-        guard let saved = defaults.object(forKey: hiddenKey) as? [String] else {
-            return Set(hideable)
-        }
-        return Set(saved).intersection(hideable)
+        defaults.stringArray(forKey: hiddenKey).map { Set($0) } ?? defaultHidden
     }
 
-    /// 藏或显示一项，返回新的隐藏集合。不许藏的 ID 不写盘。
-    @discardableResult
-    static func set(_ id: String, hidden hide: Bool, in defaults: UserDefaults = .standard) -> Set<String> {
-        var ids = hidden(in: defaults)
-        guard hideable.contains(id) else { return ids }
+    /// all 必须是当前全部主题的 id。写入前按最新偏好复查，最后一款可见的藏不掉。
+    static func set(_ id: String, hidden hide: Bool, all: [String], in defaults: UserDefaults = .standard) -> Set<String> {
+        let saved = hidden(in: defaults)
+        guard all.contains(id), !hide || tabAction(for: id, all: all, hidden: saved)?.hides == true else { return saved }
+        // 全部藏起时靠兜底露出的那款，先记成可见，免得恢复别款后它又消失。
+        var ids = saved.subtracting(visibleIDs(all, entry: .quick, hidden: saved))
         if hide { ids.insert(id) } else { ids.remove(id) }
-        defaults.set(hideable.filter { ids.contains($0) }, forKey: hiddenKey)
+        if ids != saved { defaults.set(ids.sorted(), forKey: hiddenKey) }
         return ids
     }
 
-    /// 这个入口的标签，保持原顺序，用户自加的都在。
+    /// 菜单栏列全部；右键菜单去掉藏起的，一款不剩时露出第一款。
     static func visibleIDs(_ all: [String], entry: Entry, hidden: Set<String>) -> [String] {
-        entry == .full ? all : all.filter { !hidden.contains($0) }
+        guard entry == .quick else { return all }
+        let shown = all.filter { !hidden.contains($0) }
+        return shown.isEmpty ? Array(all.prefix(1)) : shown
     }
 
     /// 现在显示哪一页：先看这次点过的标签，再看当前风格，都不可见就用第一个可见的，一个可见的都没有就留在当前风格。只算，不写。
@@ -49,12 +49,13 @@ enum PetStyleMenu {
         return visible.first ?? current
     }
 
-    /// 标签的右键项，只有一项。返回 nil 就不挂菜单。
-    static func tabAction(for id: String, hidden: Set<String>) -> TabAction? {
-        guard hideable.contains(id) else { return nil }
-        return hidden.contains(id)
-            ? TabAction(title: "在右键菜单显示", hides: false)
-            : TabAction(title: "从右键菜单隐藏", hides: true)
+    /// 藏起的可以恢复，可见的可以藏；只剩最后一款可见时没有动作。all 必须是当前全部主题的 id。
+    static func tabAction(for id: String, all: [String], hidden: Set<String>) -> TabAction? {
+        let shown = visibleIDs(all, entry: .quick, hidden: hidden)
+        if shown.contains(id) {
+            return Set(shown).count > 1 ? TabAction(title: "从右键菜单隐藏", hides: true) : nil
+        }
+        return all.contains(id) ? TabAction(title: "在右键菜单显示", hides: false) : nil
     }
 
     /// 自动收起时长这一行只在完整区出现。
@@ -86,8 +87,8 @@ final class PetStyleSession: ObservableObject {
         hidden = PetStyleMenu.hidden(in: defaults)
     }
 
-    func set(_ id: String, hidden hide: Bool) {
-        hidden = PetStyleMenu.set(id, hidden: hide, in: defaults)
+    func set(_ id: String, hidden hide: Bool, all: [String]) {
+        hidden = PetStyleMenu.set(id, hidden: hide, all: all, in: defaults)
     }
 
 
@@ -105,14 +106,14 @@ final class PetStyleSession: ObservableObject {
 }
 
 private extension View {
-    /// 标签整块可右键，只有一项。不能隐藏的标签不挂菜单。
+    /// 藏起的标签可以恢复，可见的可以藏；最后一款可见的没有动作，就不挂菜单。
     @MainActor @ViewBuilder
-    func petStyleTabMenu(_ id: String, _ session: PetStyleSession) -> some View {
-        if let action = PetStyleMenu.tabAction(for: id, hidden: session.hidden) {
-            contentShape(Rectangle())
-                .contextMenu {
-                    Button(action.title) { session.set(id, hidden: action.hides) }
-                }
+    func petStyleTabMenu(_ id: String, _ session: PetStyleSession, _ look: PetLook) -> some View {
+        if let action = PetStyleMenu.tabAction(for: id, all: look.themes.map(\.id), hidden: session.hidden) {
+            contentShape(Rectangle()).contextMenu {
+                // 菜单开着时主题可能增减，点下去再取一次完整列表。
+                Button(action.title) { session.set(id, hidden: action.hides, all: look.themes.map(\.id)) }
+            }
         } else {
             self
         }
@@ -197,7 +198,7 @@ struct LookPicker: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .petStyleTabMenu(option.id, session)
+                .petStyleTabMenu(option.id, session, look)
                 .padding(.bottom, selected ? -2 : 0)
                 .zIndex(selected ? 1 : 0)
                 .accessibilityAddTraits(selected ? .isSelected : [])
