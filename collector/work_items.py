@@ -15,6 +15,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import posixpath
 from pathlib import Path
 import re
 import sqlite3
@@ -304,8 +305,8 @@ def explicit_refs(text, known=()):
                 r"(?<![A-Za-z0-9_\-.]){}(?![A-Za-z0-9_\-])".format(re.escape(value)), text):
             found.append("id:" + value)
     for value in _DELIVERABLE.findall(text):
-        path = os.path.normpath(value.rstrip(" 。，；;,.").rstrip())
-        if path.count("/") >= 2 and os.path.splitext(path)[1]:
+        path = posixpath.normpath(value.rstrip(" 。，；;,.").rstrip())
+        if path.count("/") >= 2 and posixpath.splitext(path)[1]:
             found.append("file:" + path)
     labelled = {value[4:] for value in found if value.startswith("ref:")}
     result = [value for value in dict.fromkeys(found) if not (value.startswith("id:") and value[3:] in labelled)]

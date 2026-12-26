@@ -184,6 +184,46 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(explicit_refs(" ".join("AB-{}".format(n) for n in range(9))), [])
         self.assertEqual(explicit_refs("交付物：/demo/out/图.txt"), ["file:/demo/out/图.txt"])
 
+    def assert_deliverable_refs(self, text, expected):
+        # 第二遍运行同一份函数代码，只在复制出来的全局命名空间里把 os 换成 None。
+        # 解析若又依赖 os.path，在 Mac 上也会立即报错；真正的 os 和被测模块都不变。
+        import types
+
+        without_os = types.FunctionType(
+            explicit_refs.__code__,
+            {**explicit_refs.__globals__, "os": None},
+            argdefs=explicit_refs.__defaults__,
+        )
+        for label, refs in (("host", explicit_refs), ("without os", without_os)):
+            with self.subTest(text=text, run=label):
+                self.assertEqual(refs(text), expected)
+
+    def test_deliverable_identity_keeps_chinese_and_spaces(self):
+        self.assert_deliverable_refs(
+            "交付物：/demo/项目 资料/结果 图.txt",
+            ["file:/demo/项目 资料/结果 图.txt"],
+        )
+
+    def test_deliverable_identity_resolves_dot_segments(self):
+        for path, expected in (
+            ("/demo/./out/图.txt", "/demo/out/图.txt"),
+            ("/demo/out/../图.txt", "/demo/图.txt"),
+        ):
+            self.assert_deliverable_refs("交付物：" + path, ["file:" + expected])
+
+    def test_deliverable_identity_needs_depth_and_extension(self):
+        for path in ("/图.txt", "/demo/../图.txt", "/demo/out/结果", "/demo/out.d/结果"):
+            self.assert_deliverable_refs("交付物：" + path, [])
+
+    def test_deliverable_identity_ignores_windows_paths(self):
+        for path in (
+            r"C:\demo\out\图.txt",
+            "C:/demo/out/图.txt",
+            r"\\server\share\图.txt",
+            r"/demo\out\图.txt",
+        ):
+            self.assert_deliverable_refs("交付物：" + path, [])
+
     def test_a_plan_inside_a_script_is_read_as_data(self):
         found = embedded_calls('await tools.update_plan({plan: [{step: "画图", status: "pending"}]});'.replace("'", '"'), "update_plan")
         self.assertEqual(found, [{"plan": [{"step": "画图", "status": "pending"}]}])
