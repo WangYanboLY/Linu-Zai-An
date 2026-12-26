@@ -71,6 +71,8 @@ struct WorkEvent: Decodable, Identifiable, Equatable {
     let conversation: String?
     /// Every conversation that put the same request, when several did.
     var conversations: [String]? = nil
+    /// 原交办对象的姓名，有确证时才有。
+    var noticeRecipient: String? = nil
 
     /// Whether the event came from this conversation, or was repeated in it.
     func concerns(_ id: String) -> Bool {

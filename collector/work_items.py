@@ -136,7 +136,7 @@ def _reject(value):
     raise ValueError("not JSON: " + value)
 
 
-def parse_dispatch(text):
+def parse_dispatch(text, repeated=None):
     """The dispatch rows, or None unless this is real data in strict JSON. Nothing is executed."""
     match = DISPATCH_PREFIX.match(text.lstrip("\ufeff"))
     if not match:
@@ -154,6 +154,8 @@ def parse_dispatch(text):
     for row in value["交办"][:2000]:
         number = row.get("编号") if isinstance(row, dict) else None
         number = str(number).strip() if isinstance(number, (str, int)) and not isinstance(number, bool) else ""
+        if repeated is not None and number in seen:  # 重号另记，列表仍只留第一条
+            repeated.add(number)
         if number and len(number) <= 80 and number not in seen:
             seen.add(number)
             rows.append(row)
@@ -167,6 +169,7 @@ class Dispatches:
         self.path = Path(path) if path else None
         self.stamp = None
         self.rows = []
+        self.repeated = set()
 
     def read(self):
         if self.path is None:
@@ -174,14 +177,15 @@ class Dispatches:
         try:
             info = self.path.stat()
         except OSError:
+            self.repeated = set()
             self.stamp, self.rows = None, []
             return []
         stamp = (info.st_mtime_ns, info.st_size)
         if stamp != self.stamp:
-            self.stamp, self.rows = stamp, []
+            self.stamp, self.rows, self.repeated = stamp, [], set()
             if stat.S_ISREG(info.st_mode) and info.st_size <= DISPATCH_LIMIT:
                 try:
-                    self.rows = parse_dispatch(self.path.read_text(encoding="utf-8")) or []
+                    self.rows = parse_dispatch(self.path.read_text(encoding="utf-8"), self.repeated) or []
                 except (OSError, UnicodeError):
                     pass
         return self.rows
@@ -783,6 +787,185 @@ def embedded_calls(source, name):
 
 # MARK: Putting it together
 
+# 通知署名：只认交办里写明的人，或公开人员表能对上的直接对话，证据不足就不署。
+_NOTICE_CHECKS = 20  # 每次刷新最多核实几件
+_NOTICE_STEPS = 3000  # 每次刷新的查询上限，每步一千条 SQLite 指令
+_NOTICE_PAGE_BYTES = 2 * 1024 * 1024
+_NOTICE_UUID = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+_NOTICE_LINK = re.compile(r"codex://threads/(" + _NOTICE_UUID + r")")
+_NOTICE_TALK = re.compile(r"(?:codex:)?(" + _NOTICE_UUID + r")")
+_NOTICE_AREA = re.compile(r'<div class="reps">(.*?)</details>\s*</div>', re.S)
+_NOTICE_PERSON = re.compile(
+    r'<a\s(?:[^>]*\s)?href="codex://threads/(' + _NOTICE_UUID + r')"[^>]*>([^<]*)</a>'
+)
+_NOTICE_ORIGINS = {"用户交办对话", "用户直接交办对话", "用户原交办对话", "原交办对话", "原始交办对话"}
+_NOTICE_NAME = re.compile(r"[\u4e00-\u9fff]{2,4}")
+# 按类别挡掉不是人名的：状态和代词、界面用语和泛称、机构、职务。
+_NOTICE_NOT_NAME = re.compile(
+    r"^[待未无暂不已需请由另某其本自我你他她它]|[们谁]|分配|指派|认领|安排|确认|处理|完成|进行|取消|离职|休假|值班|尚未|没有|同上|"
+    r"对话|会话|项目|任务|工程|计划|方案|系统|平台|软件|程序|返回|查看|打开|用户|客户|大家|全体|全员|全部|[各双多三甲乙]方|"
+    r"负责|验收|承办|主办|主责|协调|合并|记录|管理|"
+    r"中心|部门|单位|公司|集团|团队|机构|组织|政府|大学|学校|银行|联盟|[党纪]委|委员|[董理监]事|"
+    r"主[席任管编]|书记|秘书|顾问|教授|博士|会计|同[学事]|总[裁监编]|[经助协总]理|"
+    r"[等会部厂局院署处组队室司社团所阁监寺营台辅督长员师总工人者]$"
+)
+# 只看事件当时最近的一轮：是转交、后面还有没记时间的轮，或用户发言晚于事件，都不算，也不往前找。
+# 发言时间最多比开轮早 5 秒，再早就不可信。
+_NOTICE_TURN = """
+    SELECT turn.root_turn_id = turn.turn_id AND EXISTS (
+        SELECT 1 FROM thread_items AS item
+        WHERE item.thread_id = turn.thread_id AND item.turn_id = turn.turn_id
+            AND item.item_type = 'userMessage'
+            AND item.created_at_ms BETWEEN (turn.started_at - 5) * 1000 AND :at
+    ) AND NOT EXISTS (
+        SELECT 1 FROM thread_turns AS later
+        WHERE later.thread_id = turn.thread_id AND later.started_at IS NULL
+            AND (later.rollout_ordinal <= turn.rollout_ordinal) IS NOT 1
+    )
+    FROM thread_turns AS turn
+    WHERE turn.thread_id = :talk AND turn.started_at <= :at / 1000.0
+    ORDER BY turn.started_at DESC, turn.rollout_ordinal DESC
+    LIMIT 1
+"""
+
+
+def _notice_name(value):
+    """单独一个人名才返回；多人、机构、职务和泛称都返回 None。"""
+    text = value.strip() if isinstance(value, str) else ""
+    return text if _NOTICE_NAME.fullmatch(text) and not _NOTICE_NOT_NAME.search(text) else None
+
+
+def _notice_talk(value):
+    """codex:UUID 或裸 UUID 都取小写 UUID；其他写法和来源返回 None。"""
+    match = _NOTICE_TALK.fullmatch(value) if isinstance(value, str) else None
+    return match.group(1).lower() if match else None
+
+
+def _notice_roster(source):
+    """公开人员表里的 {对话 id: 姓名}。只读调度目录旁的普通小文件，读不了就当没有。"""
+    try:
+        if source is None or source.name != "数据.js" or source.parent.name != "调度":
+            return {}
+        page = source.parent.parent / "案头.html"
+        info = page.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > _NOTICE_PAGE_BYTES:
+            return {}
+        with page.open("rb") as file:
+            text = file.read(_NOTICE_PAGE_BYTES).decode("utf-8")
+    except (OSError, ValueError):
+        return {}
+    text = re.sub(r"(?s)<!--.*?-->|<(script|style)\b.*?</\1>", "", text)
+    people = {}
+    for area in _NOTICE_AREA.findall(text):
+        for talk, label in _NOTICE_PERSON.findall(area):
+            name = _notice_name(label)
+            if name:
+                people.setdefault(talk.lower(), set()).add(name)
+    return {talk: names.pop() for talk, names in people.items() if len(names) == 1}
+
+
+def _notice_origins(entries):
+    """原件里写明是用户直接交办的对话 id；其他名称的链接一概不取。"""
+    found = set()
+    for entry in entries if isinstance(entries, list) else [entries]:
+        if isinstance(entry, dict):  # 只认同一项里成对的名称和链接，备注等字段不看
+            label, links = str(entry.get("名称") or "").strip(), [str(entry.get("链接") or "").strip()]
+        else:
+            text = str(entry or "")
+            label = _NOTICE_LINK.sub("", text).strip(" \t\r\n[]()（）：:，,|-")
+            links = [match.group(0) for match in _NOTICE_LINK.finditer(text)]
+        match = _NOTICE_LINK.fullmatch(links[0]) if len(links) == 1 else None
+        if match and label in _NOTICE_ORIGINS:
+            found.add(match.group(1).lower())
+    return found
+
+
+def _notice_dispatch(row, roster):
+    """交办行明示的人，没填才看原件。填了却不是单独一个人，就不署名。"""
+    for field in ("交办对象", "主办"):
+        value = row.get(field)
+        if isinstance(value, str):
+            value = value.strip()
+        if value:
+            return _notice_name(value)
+    origins = _notice_origins(row.get("原件"))
+    return roster().get(origins.pop()) if len(origins) == 1 else None
+
+
+def _notice_claim(event, links, by_number, roster):
+    """返回（姓名，还要核实的对话 id）。每件关联任务都指向同一个人才有姓名。"""
+    talks = {_notice_talk(item) for item in (event.get("conversation"), *(event.get("conversations") or [])) if item}
+    talk = talks.pop() if len(talks) == 1 else None
+    names, proof = set(), None
+    for work in event.get("works") or [None]:
+        kind, _, number = (work or "").partition(":")
+        if kind == "dispatch":
+            same = by_number.get(number.strip(), [])
+            names.add(_notice_dispatch(same[0], roster) if len(same) == 1 else None)
+        elif talk and (work is None or links.get(work) == {talk}):
+            names.add(roster().get(talk.lower()))
+            proof = talk
+        else:
+            names.add(None)
+    return (names.pop() if len(names) == 1 else None), proof
+
+
+def _notice_direct(history, pending):
+    """核实事件当时是用户直接交代，返回 {序号: 姓名}。只读元数据，先查最近的事件。"""
+    proven, db = {}, None
+    if not history or not pending:
+        return proven
+    try:
+        db = sqlite3.connect(Path(history).absolute().as_uri() + "?mode=ro", uri=True, timeout=0.2)
+        budget = iter(range(_NOTICE_STEPS))
+        db.set_progress_handler(lambda: next(budget, None) is None, 1000)
+        for at, index, talk, name in sorted(pending, reverse=True)[:_NOTICE_CHECKS]:
+            if db.execute(_NOTICE_TURN, {"talk": talk, "at": at}).fetchone() == (1,):
+                proven[index] = name
+    except (sqlite3.Error, OSError, ValueError):
+        pass  # 库缺失、损坏、被占用或超出上限：已核实的照用，其余不署名
+    finally:
+        if db is not None:
+            db.close()
+    return proven
+
+
+def with_notice_recipients(events, works, rows, source, history, repeated=()):
+    """返回事件列表，有确证的多一个 notice_recipient（原交办对象的姓名）；不改传入的数据。"""
+    links, by_number, names, pending, loaded = {}, {}, {}, [], []
+
+    def roster():
+        if not loaded:
+            loaded.append(_notice_roster(source))
+        return loaded[0]
+
+    for work in works:
+        if isinstance(work, dict):
+            talks = (item.get("id") if isinstance(item, dict) else None for item in work.get("conversations") or [])
+            links.setdefault(work.get("id"), set()).update(map(_notice_talk, talks))
+    for row in rows:
+        if isinstance(row, dict) and row.get("编号"):
+            by_number.setdefault(str(row["编号"]).strip(), []).append(row)
+    for number in repeated:  # 同号不止一条，看不出是哪件
+        by_number.pop(number, None)
+    for index, event in enumerate(events):
+        try:
+            name, talk = _notice_claim(event, links, by_number, roster)
+            if name and talk:
+                at = when_ms(event.get("at"))
+                if at:
+                    pending.append((at, index, talk, name))
+            elif name:
+                names[index] = name
+        except Exception:  # 一件的数据不对，只是它不署名
+            continue
+    names.update(_notice_direct(history, pending))
+    return [
+        {**event, "notice_recipient": names[index]} if index in names else event
+        for index, event in enumerate(events)
+    ]
+
+
 class WorkItems:
     """Keeps ~/.agent-pet/work.json, which only the Mac app reads."""
 
@@ -835,6 +1018,9 @@ class WorkItems:
         about = self._scan(timestamp, codex, history, claude_home, desktop, numbers)
         result = {"version": 1, "generated_at": iso(timestamp),
                   **self._compose(timestamp, tasks, rows, about, desktop)}
+        result["events"] = with_notice_recipients(
+            result["events"], result["works"], rows, self.dispatches.path, history, self.dispatches.repeated
+        )
         for key, state in list(self.conversations.items()):
             if timestamp - max(state["seen_ms"], state["user_ms"]) > KEEP_WINDOW and key not in about:
                 del self.conversations[key]
