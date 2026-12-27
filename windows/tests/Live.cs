@@ -25,9 +25,8 @@ static class Live
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr wide, IntPtr extra);
     [DllImport("user32.dll")] static extern void DisableProcessWindowsGhosting();
-    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll", EntryPoint = "SetWindowPos")] static extern bool PlaceWindow(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern bool SetCursorPos(int x, int y);
-    [DllImport("user32.dll")] static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
     [DllImport("user32.dll")] static extern void mouse_event(uint flags, int x, int y, int data, UIntPtr extra);
 
     static string folder = "";
@@ -41,15 +40,12 @@ static class Live
     {
         folder = pictures;
         Directory.CreateDirectory(folder);
-        // Windows 11 opens the Start menu for a new user. It lies above every window and takes the first click.
-        SetCursorPos(300, 300);
-        Wait(() =>
+        // Whether this desktop can be used is only looked at. Nothing is pressed, clicked or moved to find out.
+        if (!Wait(Proof.Clear, 10) || !Proof.ShowBlank())
         {
-            if (!Foreground().Contains("StartMenu") && !Foreground().Contains("SearchHost")) return true;
-            Forms.SendKeys.SendWait("{ESC}");
-            Thread.Sleep(500);
-            return false;
-        }, 10);
+            Check(false, $"BLOCKED: a first sign-in page, the Start menu or another window is in the way (in front: {Foreground()}; on top: {Proof.Seen()})");
+            Environment.Exit(1);
+        }
         Console.WriteLine($"     in front: {Foreground()}");
         app = Process.Start(Path.Combine(installed, "AgentPet.exe"))!;
         try { Use(installed, demo); }
@@ -83,20 +79,26 @@ static class Live
 
         // Pointing.
         var before = GetForegroundWindow();
-        void PointAtPet() => Move(pet.Left + pet.Width * 2 / 5, pet.Top + pet.Height * 3 / 4);
+        // By its handle, so that no other window of the app can stand in for the pet.
+        var petWindow = Proof.Pet = Proof.Role("the pet", window => AutomationElement.FromHandle(window).FindFirst(TreeScope.Subtree,
+            new PropertyCondition(AutomationElement.AutomationIdProperty, "pet")) != null);
+        void PointAtPet() => Move(petWindow, pet.Left + pet.Width * 2 / 5, pet.Top + pet.Height * 3 / 4);
         PointAtPet();
         Check(Wait(() => Boxes().Count == 2, 5), "pointing at the pet opens the panel");
+        Proof.StopIfFailed("the panel did not open");
         Thread.Sleep(700);
         Picture("2-panel");
         var panel = Boxes().Last();
+        Proof.Panel = Proof.Role("the progress panel", window => Proof.Find(window, "随手记下一个想法…", true) != null);
         Check(panel.Right <= area.Right && panel.Bottom <= area.Bottom && panel.Left >= 0 && panel.Top >= 0, "the panel stays on the screen");
         Check(GetForegroundWindow() == before, "the panel leaves the keyboard where it was");
         // The red circle sits at the top right of the pet.
-        Move(pet.Left + pet.Width * 83 / 124, pet.Top + pet.Height * 52 / 158);
+        Move(petWindow, pet.Left + pet.Width * 83 / 124, pet.Top + pet.Height * 52 / 158);
         Check(Wait(() => Part("升级构建脚本") != null, 3), "pointing at the red circle shows what waits for the user");
+        Proof.StopIfFailed("the red circle did not show what it stands for");
         Thread.Sleep(500);
         Picture("3-red-circle");
-        Move(panel.Left + 150, panel.Top + 300);
+        Move(Proof.Panel, panel.Left + 150, panel.Top + 300);
         Thread.Sleep(900);
         Check(Boxes().Count == 2, "the panel stays open under the pointer");
         Move(60, 60);
@@ -124,12 +126,7 @@ static class Live
         Press("Claude 4");
         Press("标为已读");
         Check(Wait(() => Part("新回答 4") != null, 3), "ticking an answer lowers the yellow number");
-        Press("随手记下一个想法…");
-        Forms.Clipboard.SetText("在 Windows 上记一笔");
-        Forms.SendKeys.SendWait("^v");
-        Thread.Sleep(300);
-        Picture("4-note");
-        Forms.SendKeys.SendWait("{ENTER}");
+        WriteNote("随手记下一个想法…", "在 Windows 上记一笔");
         var thoughts = Storage.PathOf("thoughts.jsonl");
         Check(Wait(() => ReadWhenReady(thoughts).Contains("在 Windows 上记一笔"), 3), "a note is typed and saved");
         Move(60, 60);
@@ -141,13 +138,13 @@ static class Live
         Check(Wait(() => PetName().Contains("进行中 2，新回答 5"), 12), "a finished conversation moves from green to yellow");
         Thread.Sleep(1200);
         Picture("5-finished");
-        // "Do not disturb" is on here, so the notification waits in the notification center, which Windows+N opens.
-        const byte windowsKey = 0x5B, n = 0x4E;
-        foreach (var (key, up) in new[] { (windowsKey, 0u), (n, 0u), (n, 2u), (windowsKey, 2u) }) keybd_event(key, 0, up, UIntPtr.Zero);
+        // The notification waits in the notification center, which belongs to Windows, and no keys are sent there to open it.
+        // This is only a picture of the screen as it is, and proves nothing about the notification.
         Thread.Sleep(2500);
         Picture("5-notification");
-        Forms.SendKeys.SendWait("{ESC}");
-        Thread.Sleep(1000);
+        // Whether the notification arrived stays open. The test only goes on if nothing got in the way meanwhile.
+        Console.WriteLine("     not proven: whether the notification arrived, 5-notification is only a picture");
+        Proof.Need(Proof.OnAim(), "something got in the way while the notification was due");
 
         // Check each visible built-in theme in the installed app, finishing on pixel.
         var bundled = Themes.Bundled(Path.Combine(installed, "skins")).ToList();
@@ -166,8 +163,9 @@ static class Live
             PointAtPet();
             Thread.Sleep(300);
             Click(0x0008, 0x0010);
-            Check(Wait(() => Boxes().Count == 2 && Part(theme) != null, 5), $"a right click opens the picker ({theme})");
-            Press(theme);
+            Check(Wait(() => Boxes().Count == 2 && Proof.PickerOpen() && Part(theme) != null, 5), $"a right click opens the picker ({theme})");
+            Proof.StopIfFailed("the picker did not open");
+            PressInPicker(theme);
             // Both status pets have a saved default. Exercise the initial settings first.
             if (key is "nai" or "otto")
             {
@@ -187,13 +185,15 @@ static class Live
                     PointAtPet();
                     Thread.Sleep(300);
                     var petUncovered = Witness.PointerIsOnApp();
+                    Proof.Need(petUncovered, "the pointer could not be read or is not on the app, so there was no second right click");
                     if (petUncovered) Click(0x0008, 0x0010);
-                    var pickerReopened = petUncovered && Wait(() => Boxes().Count == 2 && Part(theme) != null
+                    var pickerReopened = petUncovered && Wait(() => Boxes().Count == 2 && Proof.PickerOpen() && Part(theme) != null
                         && GetForegroundWindow() == Windows().Last().Window, 5);
                     Check(pickerReopened, $"a right click reopens the picker after an outside process took the focus ({theme})");
+                    Proof.StopIfFailed("the picker did not open again");
                     if (pickerReopened)
                     {
-                        Press(theme);
+                        PressInPicker(theme);
                         gallery = WaitForGallery(key == "otto");
                         chosen = Figure(pet);
                         CheckPreview(gallery, key == "otto", true);
@@ -201,7 +201,7 @@ static class Live
                 }
                 Check(Boxes().Count == 2 && Boxes().Last().Equals(gallery), $"{theme} stayed open throughout sampling");
             }
-            else Press(option.Pets[Math.Min(1, option.Pets.Count - 1)].Name);
+            else PressInPicker(option.Pets[Math.Min(1, option.Pets.Count - 1)].Name);
             Thread.Sleep(700);
             Picture($"6-{key}-picker");
             var shown = Boxes().Last();
@@ -221,22 +221,29 @@ static class Live
         }
 
         // A screen that shrinks. The pet is pushed out of view first, as if that part of the screen had gone.
-        Native.Move(Windows()[0].Window, area.Right + 500, area.Bottom + 500);
-        PostMessage(new IntPtr(0xFFFF), 0x007E, new IntPtr(32), new IntPtr(area.Width | area.Height << 16));
-        Check(Wait(() => Boxes()[0].Right <= area.Right && Boxes()[0].Bottom <= area.Bottom, 5), "the pet comes back when its part of the screen goes away");
-        Native.Move(Windows()[0].Window, pet.Left, pet.Top);
+        Proof.Need(Proof.Owned(petWindow), "the pet's window is no longer the app's, so it was not moved off the screen");
+        Native.Move(petWindow, area.Right + 500, area.Bottom + 500);
+        Proof.ScreenChanged(area.Width, area.Height);
+        Check(Wait(() => Proof.Sure(() => Windows()[0].Window == petWindow && Boxes()[0].Right <= area.Right && Boxes()[0].Bottom <= area.Bottom), 5), "the pet comes back when its part of the screen goes away");
+        Proof.StopIfFailed("the pet did not come back to the screen");
+        Native.Move(petWindow, pet.Left, pet.Top);
         Thread.Sleep(300);
 
         // Dragging.
         PointAtPet();
         Thread.Sleep(400);
-        mouse_event(0x0002, 0, 0, 0, UIntPtr.Zero);
-        for (var step = 1; step <= 20; step++)
+        Proof.Need(Proof.OnAim(), "the pointer is not on the pet, so it was not dragged");
+        Hold(0x0002, 0x0004, () =>
         {
-            Move(pet.Left + pet.Width * 2 / 5 - 25 * step, pet.Top + pet.Height * 3 / 4 - 12 * step);
-            Thread.Sleep(20);
-        }
-        mouse_event(0x0004, 0, 0, 0, UIntPtr.Zero);
+            // Nothing moves before the pet really has the mouse. It has to keep it in every step and after the last one.
+            if (!Wait(Proof.Captured, 1)) return false;
+            for (var step = 1; step <= 20; step++)
+            {
+                if (!Proof.Captured() || !Shift(pet.Left + pet.Width * 2 / 5 - 25 * step, pet.Top + pet.Height * 3 / 4 - 12 * step, Proof.Captured)) return false;
+                Thread.Sleep(20);
+            }
+            return Proof.Captured();
+        }, "the pet did not have the mouse all the way");
         Thread.Sleep(900);
         var moved = Boxes()[0];
         Check(Math.Abs(moved.Left - pet.Left + 500) < 40 && Math.Abs(moved.Top - pet.Top + 240) < 40, $"the pet can be dragged, now at {moved.Left},{moved.Top}");
@@ -479,17 +486,17 @@ static class Live
         pointAtPet();
         Thread.Sleep(300);
         Click(0x0008, 0x0010);
-        Press("吹唢呐");
+        PressInPicker("吹唢呐");
         var suona = Figure(pet);
-        Press("栗子头");
+        PressInPicker("栗子头");
         var chestnut = Figure(pet);
         Check(!Matches(idle, suona) && Differ(suona, chestnut), "choosing either OTTO still changes the running pet");
         Picture("9-otto-chestnut");
-        Press("奶龙");
+        PressInPicker("奶龙");
         var typing = Figure(pet);
-        Press("绿眼奶蛋");
+        PressInPicker("绿眼奶蛋");
         var egg = Figure(pet);
-        Press("捧腹奶蛙");
+        PressInPicker("捧腹奶蛙");
         Check(PetName().Contains("进行中 2，新回答 1，需要处理 0") && Differ(typing, egg) && Differ(egg, Figure(pet)),
             "choosing the highlighted egg, then the laugh, changes the desktop immediately with work still running");
         var saved = File.ReadAllText(Storage.PathOf("look.json"));
@@ -710,23 +717,35 @@ static class Live
         catch (ElementNotAvailableException) { return System.Windows.Rect.Empty; }
     }
 
-    static void Press(string name)
+    static void Press(string name, bool edit = false, bool inPicker = false)
     {
         var place = System.Windows.Rect.Empty;
-        if (!Wait(() =>
+        var window = IntPtr.Zero;
+        AutomationElement? control = null;
+        // The caller says which window it means. Nothing is looked for in any other.
+        if (!Wait(() => Proof.Sure(() =>
         {
-            place = BoundsOf(name);
+            window = inPicker ? Proof.Picker() : Proof.Panel;
+            control = Proof.Find(window, name, edit);
+            place = control?.Current.BoundingRectangle ?? System.Windows.Rect.Empty;
             return !place.IsEmpty && place.Width > 0 && place.Height > 0;
-        }, 3))
+        }), 3))
         {
             Check(false, $"there is something called {name}");
             Picture("missing-" + failures);
-            return;
+            Proof.Need(false, $"there is nothing called {name} to press");
         }
-        Move((int)(place.Left + place.Width / 2), (int)(place.Top + place.Height / 2));
+        var y = (int)(place.Top + place.Height / 2);
+        // A hint may lie over the middle of a text box, and it is not the box. Then a spot beside it has to do.
+        var x = new[] { place.Left + place.Width / 2, place.Left + 4, place.Right - 5 }.Select(spot => (int)spot)
+            .FirstOrDefault(spot => !edit || Proof.Shows(window, control, new Point(spot, y)));
+        Move(window, x, y, control);
         Click(0x0002, 0x0004);
         Thread.Sleep(350);
     }
+
+    // For the picker's buttons. Press alone means the panel. Neither looks into the other window.
+    static void PressInPicker(string name) => Press(name, inPicker: true);
 
     static void Check(bool passed, string what)
     {
@@ -750,19 +769,251 @@ static class Live
         return condition();
     }
 
-    static void Move(int x, int y)
+    // Without a window, the pointer goes to the test's own blank corner around (60, 60), and nowhere else.
+    static void Move(int x, int y) => Move(Proof.Blank, x, y);
+
+    static void Move(IntPtr window, int x, int y, AutomationElement? control = null)
     {
-        SetCursorPos(x, y);
+        Proof.Aim(window, x, y, control);
+        Proof.Need(Shift(x, y, Proof.OnAim) && Proof.OnAim(), "the pointer could not be put there or did not stay there");
+    }
+
+    // Not even the tiny movement follows if the pointer could not be set or is not where it has to be.
+    static bool Shift(int x, int y, Func<bool> there)
+    {
+        Proof.Spot = new Point(x, y);
+        if (!SetCursorPos(x, y) || !there()) return false;
         // A tiny real movement, so windows notice the pointer.
         mouse_event(0x0001, 1, 0, 0, UIntPtr.Zero);
+        return true;
     }
 
     static void Click(uint down, uint up)
     {
         Thread.Sleep(150);
+        Proof.Need(Proof.OnAim(), "what should be clicked is no longer under the pointer, so nothing was pressed");
+        Hold(down, up, () => { Thread.Sleep(60); return Proof.Holds(); }, "what was clicked went away under the pressed button");
+    }
+
+    // Whatever happens while a button is down, it comes up again, once. What was lost or went wrong meanwhile then ends the test.
+    static void Hold(uint down, uint up, Func<bool> during, string lost)
+    {
+        var kept = false;
         mouse_event(down, 0, 0, 0, UIntPtr.Zero);
-        Thread.Sleep(60);
-        mouse_event(up, 0, 0, 0, UIntPtr.Zero);
+        try { kept = during(); }
+        catch (Exception error) { lost += $" ({error.GetType().Name}: {error.Message})"; }
+        finally { mouse_event(up, 0, 0, 0, UIntPtr.Zero); }
+        Proof.Need(kept, lost + ", so the button was only released");
+    }
+
+    // Only the app's windows and the test's own are ever put on top.
+    static bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags)
+    {
+        var owner = Proof.Owner(window);
+        Proof.Need(owner == Process.GetCurrentProcess().Id || owner == app.Id, "the window to put on top is neither the app's nor the test's own");
+        return PlaceWindow(window, after, x, y, width, height, flags);
+    }
+
+    // Pastes a note into its edit box and sends it. Every step, the clipboard included, needs proof of its own.
+    static void WriteNote(string name, string text)
+    {
+        Press(name, true);
+        Proof.Need(Wait(Proof.Typing, 3), $"the keyboard is not in {name}, so nothing was copied or typed");
+        Proof.Need(Proof.Sure(() => { Forms.Clipboard.SetText(text); return Forms.Clipboard.GetText() == text; }) && Proof.Typing(),
+            $"the clipboard does not hold the note or the keyboard left {name}, so nothing was pasted");
+        Forms.SendKeys.SendWait("^v");
+        Thread.Sleep(300);
+        Picture("4-note");
+        Proof.Need(Proof.Typing(), $"the keyboard left {name}, so Enter was not pressed");
+        Forms.SendKeys.SendWait("{ENTER}");
+    }
+
+    // No proof, no input. What the test points at, presses or types into is looked at here first, and anything unclear ends
+    // the whole test as a failure. Looking itself moves, presses and changes nothing.
+    static class Proof
+    {
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr window, uint kind);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int size);
+        [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref Input input);
+
+        struct Input
+        {
+            public int Size, Flags;
+            public IntPtr Active, Focus, Capture, Menu, Moving, Caret;
+            public int Left, Top, Right, Bottom;
+        }
+
+        // The test's own blank corner around (60, 60). The pointer rests there, and a click outside the app lands there.
+        public static IntPtr Blank;
+
+        // The app's pet and its panel, kept from when they were first seen. All of its windows have the same title.
+        public static IntPtr Pet, Panel;
+
+        // What the next input is meant for: this spot in this window and, if there is one, this very control.
+        public static Point Spot;
+        static IntPtr window;
+        static AutomationElement? control;
+        static int failed; // how many checks had failed by then
+
+        public static void Need(bool proven, string why)
+        {
+            if (proven) return;
+            var seen = "nothing could be read";
+            Sure(() =>
+            {
+                var there = TopAt(Spot);
+                seen = $"in front: {Foreground()}; at {Spot.X},{Spot.Y}: window 0x{there.ToInt64():X} of process {Owner(there)}";
+                return true;
+            });
+            throw new InvalidOperationException($"BLOCKED: {why} ({seen})");
+        }
+
+        // What was checked since the last thing the test did has to hold before it does another.
+        public static void StopIfFailed(string why) => Need(failures == failed, why + ", so nothing more was sent");
+
+        // Whose is this window now? Its number may have passed to another process.
+        public static int Owner(IntPtr window) => GetWindowThreadProcessId(window, out var owner) == 0 ? 0 : owner;
+
+        public static bool Owned(IntPtr window) => IsWindowVisible(window)
+            && Owner(window) == (window == Blank ? Process.GetCurrentProcess().Id : app.Id);
+
+        // The one window of the app that has this in it. None, or more than one, proves nothing.
+        public static IntPtr Role(string what, Func<IntPtr, bool> has)
+        {
+            var found = new List<IntPtr>();
+            Need(Wait(() => Sure(() => (found = Windows().Select(item => item.Window).Where(has).ToList()).Count == 1), 3),
+                $"the app has no window, or more than one, that is {what}");
+            return found[0];
+        }
+
+        // The picker is the app's window in front that is neither of the two. It takes the focus, which the panel does not.
+        public static IntPtr Picker() => Windows().Select(item => item.Window)
+            .FirstOrDefault(item => item != Pet && item != Panel && item == GetForegroundWindow());
+
+        // Is it open, and is it the last window, the one Part looks into? The panel may have parts of the same name.
+        public static bool PickerOpen() => Picker() is var picker && Owned(picker) && picker == Windows().LastOrDefault().Window;
+
+        // Tells the app's own windows that the screen has changed, the hidden one through which SystemEvents hears of it included.
+        // While Windows goes through them, they are only written down. Whatever may throw comes after that.
+        public static void ScreenChanged(int width, int height)
+        {
+            failed = failures;
+            var all = new List<IntPtr>();
+            EnumWindows((window, _) => { all.Add(window); return true; }, IntPtr.Zero);
+            foreach (var window in all)
+            {
+                Need(Owned(Pet), "the pet's window is no longer the app's, so no change of the screen was announced");
+                if (Owner(window) == app.Id) PostMessage(window, 0x007E, new IntPtr(32), new IntPtr(width | height << 16));
+            }
+        }
+
+        // Can this desktop still be used? The Start menu, which Windows 11 opens for a new user, takes the first click, and a first
+        // sign-in page may cover all of it.
+        public static bool Usable() => Foreground() is var front && !front.Contains("StartMenu") && !front.Contains("SearchHost")
+            && Tops().Any(name => name is "Progman" or "WorkerW");
+
+        // Before the app starts, nothing may be in doubt: something is in front, and all nine points show the desktop, the taskbar
+        // or a console. A first sign-in page that leaves some of the desktop free is still in the way.
+        public static bool Clear() => Sure(() => Foreground() != "" && Usable() && Tops().All(name =>
+            name is "Progman" or "WorkerW" or "Shell_TrayWnd" or "ConsoleWindowClass" or "CASCADIA_HOSTING_WINDOW_CLASS"));
+
+        public static string Seen() => string.Join(", ", Tops().Distinct());
+
+        // What lies on top at nine points all over the screen, by the class of its window.
+        static IEnumerable<string> Tops()
+        {
+            var screen = Forms.Screen.PrimaryScreen.Bounds;
+            return Enumerable.Range(0, 9).Select(n =>
+            {
+                var name = new System.Text.StringBuilder(64);
+                GetClassName(TopAt(new Point(screen.Left + screen.Width * (n % 3 * 2 + 1) / 6, screen.Top + screen.Height * (n / 3 * 2 + 1) / 6)), name, 64);
+                return name.ToString();
+            });
+        }
+
+        public static bool ShowBlank()
+        {
+            var thread = new Thread(() =>
+            {
+                using var form = new Forms.Form { FormBorderStyle = Forms.FormBorderStyle.None, ShowInTaskbar = false };
+                SetWindowPos(form.Handle, new IntPtr(-1), 40, 40, 40, 40, 0x0050); // on top and shown, but not activated
+                Blank = form.Handle;
+                Forms.Application.Run();
+            }) { IsBackground = true };
+            thread.SetApartmentState(ApartmentState.STA);
+            thread.Start();
+            return Wait(() => Blank != IntPtr.Zero && TopAt(new Point(60, 60)) == Blank, 5);
+        }
+
+        // Says what the next input is meant for, and waits until it can be seen there. Nothing has moved yet.
+        public static void Aim(IntPtr window, int x, int y, AutomationElement? control)
+        {
+            (Proof.window, Proof.control, Spot, failed) = (window, control, new Point(x, y), failures);
+            Need(Wait(() => Sure(() => Reaches(Spot)), 2), "what to point at is covered, disabled, replaced, gone or not where it should be");
+        }
+
+        // Is the pointer really there, and would a click reach exactly that? The quick look comes last, right before the input.
+        public static bool OnAim() => Sure(() => GetCursorPos(out var at) && Near(at) && Reaches(at)
+            && GetCursorPos(out at) && Near(at) && Owned(window) && HasFocus() && TopAt(at) == window);
+
+        // Does that window really have the mouse? To lie under the pointer is not enough for that.
+        public static bool Captured()
+        {
+            var input = new Input { Size = Marshal.SizeOf(typeof(Input)) };
+            return Owned(window) && GetCursorPos(out var at) && Near(at)
+                && GetGUIThreadInfo(GetWindowThreadProcessId(window, out _), ref input) && (input.Capture == window || input.Moving == window);
+        }
+
+        // Is what was pressed still there, with the mouse or at least under the pointer?
+        public static bool Holds() => Sure(() => Works(control)
+            && (Captured() || Owned(window) && GetCursorPos(out var at) && Near(at) && TopAt(at) == window));
+
+        // Is the keyboard in the very box that was clicked, and its window in front? A new box of the same name is another one.
+        public static bool Typing() => Sure(() => Usable() && control is not null && Works(control)
+            && AutomationElement.FocusedElement.Equals(control) && Owned(window) && GetForegroundWindow() == window);
+
+        // The text box, or else the button, of this name in this window. Text of the same name is neither.
+        public static AutomationElement? Find(IntPtr window, string name, bool edit)
+        {
+            if (!Owned(window)) return null;
+            Condition type = new PropertyCondition(AutomationElement.ControlTypeProperty, edit ? ControlType.Edit : ControlType.Text);
+            return AutomationElement.FromHandle(window).FindFirst(TreeScope.Descendants,
+                new AndCondition(new PropertyCondition(AutomationElement.NameProperty, name), edit ? type : new NotCondition(type)));
+        }
+
+        // What goes away while it is looked at proves nothing.
+        public static bool Sure(Func<bool> look)
+        {
+            try { return look(); }
+            catch (Exception) { return false; }
+        }
+
+        static bool Near(Point at) => Math.Abs(at.X - Spot.X) < 4 && Math.Abs(at.Y - Spot.Y) < 4;
+
+        static IntPtr TopAt(Point at) => GetAncestor(WindowFromPoint(at), 2);
+
+        static bool Reaches(Point at) => Usable() && (control is null || Shows(window, control, at)) && Owned(window) && HasFocus() && TopAt(at) == window;
+
+        // The pet, the panel and the blank corner never need the focus. The picker does, up to the moment it is pressed.
+        static bool HasFocus() => window == Pet || window == Panel || window == Blank || GetForegroundWindow() == window;
+
+        static bool Works(AutomationElement? control) => control is null || control.Current.IsEnabled && !control.Current.IsOffscreen;
+
+        // Is this very control, or something in it, what this window shows at this spot? Another one of the same name is not it,
+        // whether it lies over it or has taken its place.
+        public static bool Shows(IntPtr window, AutomationElement? control, Point at) => Sure(() =>
+        {
+            if (control is null || !Works(control) || !control.Current.BoundingRectangle.Contains(at.X, at.Y)) return false;
+            var met = false;
+            for (var found = AutomationElement.FromPoint(new System.Windows.Point(at.X, at.Y)); found is not null; found = TreeWalker.RawViewWalker.GetParent(found))
+            {
+                met |= found.Equals(control);
+                if (new IntPtr(found.Current.NativeWindowHandle) == window) return met;
+            }
+            return false;
+        });
     }
 
     static void Picture(string name)

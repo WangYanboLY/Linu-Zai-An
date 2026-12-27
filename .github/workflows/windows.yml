@@ -75,7 +75,6 @@ jobs:
           path: app
       - name: Use the app
         run: |
-          (New-Object -ComObject Shell.Application).MinimizeAll()
           $env:NUGET_PACKAGES = "$env:RUNNER_TEMP\packages"
           dotnet build windows/tests/Tests.csproj -c Release -o tests --nologo -v minimal
           if ($LASTEXITCODE) { exit 1 }
