@@ -60,6 +60,7 @@ struct DashboardView: View {
     @State private var feedback = ""
     @State private var showThoughts = false
     @State private var showResolved = false
+    @State private var showRunning = true
     @State private var showRecent = true
     @State private var burst: PanelBurst?
 
@@ -253,13 +254,15 @@ struct DashboardView: View {
                     ForEach(waiting) { card($0, .attention) }
                 }
                 if !running.isEmpty {
-                    section(.running, overview)
-                    ForEach(running) { card($0, .running) }
+                    disclosure(Lane.running.title, count: running.count, isOpen: $showRunning, lane: .running)
+                    if showRunning {
+                        ForEach(running) { card($0, .running) }
+                    }
                 }
                 if overview.count(.attention) + running.count == 0 && overview.recentAnswers.isEmpty {
                     empty(Lane.running.emptyMessage)
                 }
-                recentSection(overview.recentAnswers)
+                recentSection(overview.recentAnswers, alongside: Set((waiting + running).map { WorkLink.canonical($0.id) }))
                 resolvedSection
                 thoughtsSection
             }
@@ -276,18 +279,18 @@ struct DashboardView: View {
         }
     }
 
-    private func card(_ task: AgentTask, _ lane: Lane) -> some View {
-        ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: { showWork($0, from: task.id) },
+    private func card(_ task: AgentTask, _ lane: Lane, secondary: Bool = false) -> some View {
+        let key = WorkLink.canonical(task.id)
+        return ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: { showWork($0, from: task.id) },
                          onOpen: { open(task) }, onTick: { tick(task) })
-            .overlay { if visit?.id == WorkLink.canonical(task.id) { VisitMark() } }
-            .id(lane == .answers && store.tasks.contains(where: { $0.id == task.id && $0.pendingAnswer != nil })
-                ? "answer:" + task.id : WorkLink.canonical(task.id))
+            .overlay { if !secondary && visit?.id == key { VisitMark() } }
+            .id(secondary ? "answer:" + key : key)
     }
 
     @ViewBuilder
-    private func recentSection(_ answers: [AgentTask]) -> some View {
+    private func recentSection(_ answers: [AgentTask], alongside current: Set<String>) -> some View {
         if !answers.isEmpty {
-            disclosure("最近回答", count: answers.count, isOpen: $showRecent)
+            disclosure(Lane.answers.badgeTitle, count: answers.count, isOpen: $showRecent, lane: .answers)
             if showRecent {
                 if answers.count > 3 {
                     Button { inbox.markRead(answers) } label: {
@@ -296,7 +299,9 @@ struct DashboardView: View {
                     .buttonStyle(PanelButtonStyle())
                     .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                ForEach(answers) { card($0, .answers) }
+                ForEach(answers) { reply in
+                    card(reply, .answers, secondary: current.contains(WorkLink.canonical(reply.id)))
+                }
             }
         }
     }
@@ -345,10 +350,14 @@ struct DashboardView: View {
         }
     }
 
-    private func disclosure(_ title: String, count: Int, isOpen: Binding<Bool>) -> some View {
+    private func disclosure(_ title: String, count: Int, isOpen: Binding<Bool>, lane: Lane? = nil) -> some View {
         Button { isOpen.wrappedValue.toggle() } label: {
             HStack(spacing: 8) {
                 PanelIcon(isOpen.wrappedValue ? .down : .right).frame(width: 14, height: 14)
+                if let lane {
+                    DesktopLaneMark(lane: lane, theme: look.panelTheme, ink: colors.ink)
+                        .frame(width: 14, height: 14).accessibilityHidden(true)
+                }
                 PanelText(title, bold: true)
                 PanelText("\(count)")
                 Spacer()
@@ -484,8 +493,13 @@ struct DashboardView: View {
     /// Shows one conversation of a work item without leaving the panel.
     private func locate(_ link: WorkLink, from item: WorkItem, step: String?) {
         let next = ConversationVisit(link: link, work: item, step: step)
-        let recent = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions).recentAnswers
-        if recent.contains(where: { WorkLink.canonical($0.id) == next.id }) { showRecent = true }
+        let view = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions)
+        if view.items(.running).contains(where: { WorkLink.canonical($0.id) == next.id }) {
+            showRunning = true
+        } else if !view.items(.attention).contains(where: { WorkLink.canonical($0.id) == next.id }),
+                  view.recentAnswers.contains(where: { WorkLink.canonical($0.id) == next.id }) {
+            showRecent = true
+        }
         visit = next
         page = .conversations
     }

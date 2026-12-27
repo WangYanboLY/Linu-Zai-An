@@ -278,13 +278,12 @@ struct DesktopCounts: View {
     }
 }
 
-private struct DesktopCounter: View {
+/// The same mark is used on the pet and on the matching disclosure in the panel.
+struct DesktopLaneMark: View {
     let lane: Lane
-    let count: Int
     let theme: PanelTheme
     let ink: Color
 
-    private var label: String { count > 99 ? "99+" : String(count) }
     private var pixel: Bool { theme.style == .pixel }
     private var mono: Bool { theme.id == "otto" }
     private var tint: Color {
@@ -296,30 +295,8 @@ private struct DesktopCounter: View {
         }
     }
 
-    static func width(for count: Int) -> CGFloat {
-        count > 99 ? 36 : (count > 9 ? 33 : 29)
-    }
-
-    var body: some View {
-        let quiet = count == 0
-        let width = Self.width(for: count)
-        HStack(spacing: pixel ? 3 : 2.5) {
-            if pixel {
-                pixelMark
-                pixelLabel
-            } else {
-                drawnMark
-                Text(label)
-                    .font(.system(size: count > 99 ? 10 : 12,weight:.bold,design: mono ? .default : .rounded))
-                    .monospacedDigit().foregroundStyle(ink)
-            }
-        }
-        .opacity(quiet ? 0.57 : 1)
-        .frame(width:width,height:22)
-        .contentShape(Rectangle())
-        .help("\(lane.badgeTitle)：\(count)")
-        .accessibilityElement(children:.ignore)
-        .accessibilityLabel("\(lane.badgeTitle) \(count)")
+    @ViewBuilder var body: some View {
+        if pixel { pixelMark } else { drawnMark }
     }
 
     private var drawnMark: some View {
@@ -370,6 +347,42 @@ private struct DesktopCounter: View {
                 }
             }
         }.frame(width:10.5,height:CGFloat(rows.count)*1.5)
+    }
+}
+
+private struct DesktopCounter: View {
+    let lane: Lane
+    let count: Int
+    let theme: PanelTheme
+    let ink: Color
+
+    private var label: String { count > 99 ? "99+" : String(count) }
+    private var pixel: Bool { theme.style == .pixel }
+    private var mono: Bool { theme.id == "otto" }
+
+    static func width(for count: Int) -> CGFloat {
+        count > 99 ? 36 : (count > 9 ? 33 : 29)
+    }
+
+    var body: some View {
+        let quiet = count == 0
+        let width = Self.width(for: count)
+        HStack(spacing: pixel ? 3 : 2.5) {
+            DesktopLaneMark(lane: lane, theme: theme, ink: ink)
+            if pixel {
+                pixelLabel
+            } else {
+                Text(label)
+                    .font(.system(size: count > 99 ? 10 : 12,weight:.bold,design: mono ? .default : .rounded))
+                    .monospacedDigit().foregroundStyle(ink)
+            }
+        }
+        .opacity(quiet ? 0.57 : 1)
+        .frame(width:width,height:22)
+        .contentShape(Rectangle())
+        .help("\(lane.badgeTitle)：\(count)")
+        .accessibilityElement(children:.ignore)
+        .accessibilityLabel("\(lane.badgeTitle) \(count)")
     }
 
     private static let glyphs: [Character:[UInt8]] = [
