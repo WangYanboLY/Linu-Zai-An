@@ -75,8 +75,6 @@ jobs:
           path: app
       - name: Use the app
         run: |
-          # Windows 11 greets a new user with a full-screen question, and the runner's own window covers the desktop.
-          Get-Process UserOOBEBroker, WWAHost, CloudExperienceHostBroker -ErrorAction SilentlyContinue | Stop-Process -Force
           (New-Object -ComObject Shell.Application).MinimizeAll()
           $env:NUGET_PACKAGES = "$env:RUNNER_TEMP\packages"
           dotnet build windows/tests/Tests.csproj -c Release -o tests --nologo -v minimal

@@ -171,16 +171,41 @@ static class Live
             // Both status pets have a saved default. Exercise the initial settings first.
             if (key is "nai" or "otto")
             {
+                Check(TakenFromOutside("SSEG") && TakenFromOutside("SSSEEGX") && Unbroken("SSS")
+                    && new[] { "EG", "SEG", "SSE", "SSES", "SSEOG", "SSEX", "SSEXG", "SSG", "SSGE", "SSOEG", "SSXEG" }
+                        .All(marks => !TakenFromOutside(marks) && !Unbroken(marks)),
+                    "only a steady picker that loses the front to an outside process and is then hidden earns another round");
+                bool Sound(int[] half) => half[0] == 1 && half[1] > 2; // one cell that keeps still, one that moves
+                Check(MayPass(new[] { 1, 3 }, true, Sound) && MayPass(new[] { 1, 1 }, false, Sound) && MayPass(new[] { 0, 0 }, false, Sound)
+                    && !MayPass(new[] { 1, 1 }, true, Sound) && !MayPass(new[] { 2, 3 }, false, Sound),
+                    "another round never wipes out a half that has already failed");
                 var gallery = WaitForGallery(key == "otto");
                 chosen = Figure(pet);
-                CheckPreview(gallery, key == "otto");
+                if (CheckPreview(gallery, key == "otto", false))
+                {
+                    // Same theme, once, from the start. The click must land on the pet, never on the window that took the focus.
+                    PointAtPet();
+                    Thread.Sleep(300);
+                    var petUncovered = Witness.PointerIsOnApp();
+                    if (petUncovered) Click(0x0008, 0x0010);
+                    var pickerReopened = petUncovered && Wait(() => Boxes().Count == 2 && Part(theme) != null
+                        && GetForegroundWindow() == Windows().Last().Window, 5);
+                    Check(pickerReopened, $"a right click reopens the picker after an outside process took the focus ({theme})");
+                    if (pickerReopened)
+                    {
+                        Press(theme);
+                        gallery = WaitForGallery(key == "otto");
+                        chosen = Figure(pet);
+                        CheckPreview(gallery, key == "otto", true);
+                    }
+                }
                 Check(Boxes().Count == 2 && Boxes().Last().Equals(gallery), $"{theme} stayed open throughout sampling");
             }
             else Press(option.Pets[Math.Min(1, option.Pets.Count - 1)].Name);
             Thread.Sleep(700);
             Picture($"6-{key}-picker");
             var shown = Boxes().Last();
-            Check(shown.Top >= area.Top && shown.Bottom <= area.Bottom, $"the whole picker is on the screen ({theme}, {shown.Height} high)");
+            Check(Boxes().Count > 1 && shown.Top >= area.Top && shown.Bottom <= area.Bottom, $"the whole picker is on the screen ({theme}, {shown.Height} high)");
             Check(File.ReadAllText(Storage.PathOf("look.json")).Contains($"\"{key}\""), $"{theme} is remembered");
             Move(60, 60);
             Click(0x0002, 0x0004);
@@ -255,31 +280,180 @@ static class Live
     }
 
     /// <summary>Sample the GIFs and OTTO stills twice, separated by more than the short answer reaction.</summary>
-    static void CheckPreview(Native.Box picker, bool otto)
+    static bool CheckPreview(Native.Box picker, bool otto, bool again)
     {
         const int columns = 4;
         var cells = Enumerable.Range(0, otto ? 4 : 3).Select(index => new Rectangle(
             picker.Left + picker.Width * (2 * index + 1) / (2 * columns) - picker.Width * 3 / 40, picker.Top + picker.Height / 2,
             picker.Width * 3 / 20, picker.Height * 3 / 8)).ToArray();
-        int[] Frames()
+        using var witness = new Witness(picker);
+        (int[], bool) Frames()
         {
             var pictures = cells.Select(_ => new List<int[]>()).ToArray();
             var watch = Stopwatch.StartNew();
+            int[] Counts() => pictures.Select(group => group.Count).ToArray();
+            var kept = Counts();
             do
             {
+                if (!witness.Look()) break;
                 for (var i = 0; i < cells.Length; i++) AddFrame(pictures[i], ScreenPixels(cells[i]));
+                // If the picker lost the front meanwhile, these pictures may show another window and do not count.
+                if (!witness.Look()) break;
+                kept = Counts();
                 Thread.Sleep(45);
             } while (watch.ElapsedMilliseconds < 2300);
-            return pictures.Select(group => group.Count).ToArray();
+            return (kept, watch.ElapsedMilliseconds >= 2300);
         }
-        var first = Frames();
-        Thread.Sleep(950);
-        var later = Frames();
+        var (first, firstFull) = Frames();
+        for (var pauseClock = Stopwatch.StartNew(); pauseClock.ElapsedMilliseconds < 950 && witness.Look();) Thread.Sleep(45);
+        var (later, laterFull) = Frames();
+        var unbroken = witness.Look();
+        // An outside process took the front from a picker that was still in place: does the app hide it now?
+        Wait(() => witness.Marks.Last() != 'E', 1);
+        Console.WriteLine($"  {(otto ? "otto" : "nai")} frames {string.Join(",", first)} (full: {firstFull}) then {string.Join(",", later)} (full: {laterFull}), picker {witness.Marks}");
         var animated = System.Windows.SystemParameters.ClientAreaAnimation;
         bool Valid(int[] counts) => counts.Select((count, index) =>
             animated && (!otto || index == 0) ? count >= 3 : count == 1).All(value => value);
+        // Another round never wipes out a half that has already failed.
+        if (!unbroken && !again && TakenFromOutside(witness.Marks)
+            && MayPass(first, firstFull, Valid) && MayPass(later, laterFull, Valid)) return true;
         Check(Valid(first) && Valid(later),
             $"{(otto ? "OTTO" : "奶龙")} preview frames before/after 3 s: {string.Join("/", first)}, {string.Join("/", later)}");
+        Check(unbroken, $"one and the same picker stayed open, in front and in place, the pause included ({(otto ? "otto" : "nai")})");
+        return false;
+    }
+
+    // One round's marks, in order: S the picker itself in front, E an outside process in front, O our own or an unknown
+    // window in front, G picker hidden, X picker moved, destroyed or not provable. The first mark after S is only E if the
+    // picker was still in place at that moment. Another round takes steady S, then E, then G.
+    static bool TakenFromOutside(string marks) =>
+        System.Text.RegularExpressions.Regex.IsMatch(marks, "^SS+E+G");
+
+    // The picker itself was in front and in place at every look, the pause included.
+    static bool Unbroken(string marks) => marks.All(mark => mark == 'S');
+
+    // Is this half not lost yet? A full one has to be valid. An unfinished one must still be able to become valid with more
+    // frames (99 stands for plenty): a cell that has to keep still and has already changed never can.
+    static bool MayPass(int[] half, bool full, Func<int[], bool> valid) => full
+        ? valid(half)
+        : Enumerable.Range(0, 1 << half.Length).Any(more =>
+            valid(half.Select((count, cell) => (more >> cell & 1) == 0 ? Math.Max(count, 1) : 99).ToArray()));
+
+    // Watches one picker window while it is sampled. The app hides the picker within moments of losing the front, so this
+    // runs on a thread of its own and checks each event on the spot. It only listens and logs, and never touches a window.
+    sealed class Witness : IDisposable
+    {
+        delegate void WinEvent(IntPtr hook, uint kind, IntPtr window, int item, int child, uint thread, uint time);
+
+        [DllImport("user32.dll")] static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WinEvent call, int process, uint thread, uint flags);
+        [DllImport("user32.dll")] static extern bool UnhookWinEvent(IntPtr hook);
+        [DllImport("user32.dll")] static extern bool PeekMessage([Out] byte[] message, IntPtr window, uint first, uint last, uint remove);
+        [DllImport("user32.dll")] static extern IntPtr DispatchMessage(byte[] message);
+        [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, [Out] int[] edges);
+        [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+        [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+        [DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint count, IntPtr handles, bool all, uint milliseconds, uint wake);
+
+        static readonly int Me = Process.GetCurrentProcess().Id;
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        readonly byte[] message = new byte[64];
+        readonly int[] place = new int[4];
+        readonly IntPtr picker;
+        readonly WinEvent call; // kept alive for the hooks
+        readonly Thread listener;
+        readonly object gate = new();
+        volatile bool over;
+        string last = "";
+
+        public string Marks { get; private set; } = "";
+
+        public Witness(Native.Box box)
+        {
+            picker = Windows().FirstOrDefault(item => item.Box.Equals(box)).Window;
+            // Measured against the frame that is sampled, never against a later reading. The first reading must match it, too.
+            place = new[] { box.Left, box.Top, box.Right, box.Bottom };
+            var edges = new int[4];
+            if (!GetWindowRect(picker, edges) || !edges.SequenceEqual(place))
+                Note('X', $"picker {Name(picker)} at {string.Join(",", edges)} instead of {string.Join(",", place)}");
+            call = Heard;
+            listener = new Thread(Listen) { IsBackground = true };
+            listener.Start();
+        }
+
+        // False, for the rest of the round, once anything but the picker itself was in front or the picker was not in place.
+        public bool Look()
+        {
+            lock (gate)
+            {
+                if (Unbroken(Marks)) See(GetForegroundWindow());
+                return Unbroken(Marks);
+            }
+        }
+
+        // The front is known before the picker is checked, so a picker still in place here was in place when it lost the front.
+        // One that is not is X at once, and no later event can change that.
+        void See(IntPtr front)
+        {
+            var visible = Owner(picker) == app.Id && IsWindowVisible(picker);
+            var edges = new int[4];
+            var read = GetWindowRect(picker, edges);
+            Note(visible && read && edges.SequenceEqual(place) ? Front(front) : 'X',
+                $"front {Name(front)}, picker {Name(picker)} {(visible ? "visible" : "hidden")} at {string.Join(",", edges)}");
+        }
+
+        // Is the pointer on the app itself, not on something that covers it?
+        public static bool PointerIsOnApp() => GetCursorPos(out var point) && Owner(WindowFromPoint(point)) == app.Id;
+
+        public void Dispose()
+        {
+            over = true;
+            listener.Join();
+        }
+
+        // Windows delivers the events in the order they happened, to the thread that set the hooks and reads its messages.
+        void Listen()
+        {
+            var hooks = new[]
+            {
+                SetWinEventHook(0x0003, 0x0003, IntPtr.Zero, call, 0, 0, 0),
+                SetWinEventHook(0x8001, 0x8003, IntPtr.Zero, call, app.Id, 0, 0)
+            };
+            if (hooks.Contains(IntPtr.Zero)) lock (gate) Note('X', "events cannot be heard");
+            while (!over)
+            {
+                MsgWaitForMultipleObjects(0, IntPtr.Zero, false, 20, 0x04FF);
+                while (PeekMessage(message, IntPtr.Zero, 0, 0, 1)) DispatchMessage(message);
+            }
+            foreach (var hook in hooks) UnhookWinEvent(hook);
+        }
+
+        void Heard(IntPtr hook, uint kind, IntPtr window, int item, int child, uint thread, uint time)
+        {
+            lock (gate)
+            {
+                if (kind == 0x0003 && Unbroken(Marks)) See(window);
+                else if (kind == 0x0003) Note(Front(window), $"front became {Name(window)}");
+                else if (kind != 0x8002 && window == picker && item == 0)
+                    Note(kind == 0x8003 ? 'G' : 'X', kind == 0x8003 ? "picker was hidden" : "picker was destroyed");
+            }
+        }
+
+        void Note(char mark, string text)
+        {
+            Marks += mark;
+            if (text != last) Console.WriteLine($"  {clock.ElapsedMilliseconds,6} ms {mark} {text}");
+            last = text;
+        }
+
+        char Front(IntPtr window)
+        {
+            var owner = Owner(window);
+            return window == picker ? 'S' : owner != 0 && owner != app.Id && owner != Me ? 'E' : 'O';
+        }
+
+        static int Owner(IntPtr window) => GetWindowThreadProcessId(window, out var owner) == 0 ? 0 : owner;
+
+        static string Name(IntPtr window) => $"0x{window.ToInt64():X} pid {Owner(window)}";
     }
 
     static void OttoReply(Native.Box pet, int[] chosen, Action answer, Action pointAtPet)
