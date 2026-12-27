@@ -21,6 +21,8 @@ sealed class AgentTask
     [DataMember(Name = "completed")] public int? Completed;
     [DataMember(Name = "total")] public int? Total;
     [DataMember(Name = "url")] public string? Url;
+    [DataMember(Name = "pending_answer")]
+    public PendingAnswer? PendingAnswer { get; set; }
     [DataMember(Name = "answer_revision")] public string? AnswerRevision;
     /// <summary>Which circle counts it, as judged by the collector. Null when it needs nothing.</summary>
     [DataMember(Name = "lane")] public string? Lane;
@@ -71,7 +73,7 @@ sealed class TaskStore
     {
         try
         {
-            var snapshot = Storage.Read<TaskSnapshot>(path);
+            var snapshot = PendingAnswers.Read(path);
             HasSnapshot = snapshot != null;
             GeneratedAt = Times.Parse(snapshot?.GeneratedAt);
             Tasks = snapshot?.Tasks ?? [];

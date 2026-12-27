@@ -157,10 +157,14 @@ class CollectedLaneTests(unittest.TestCase):
             self.assertEqual(collect_claude(root / "claude", root, current), [])
             record.update(lastTurnEdgeAt=current - 1000, lastAssistantUuid="final", lastFocusedAt=current - 2000)
             note.write_text(json.dumps(record))
-            os.utime(note, ns=(2, 2))
+            os.utime(note, (1_735_776_000, 1_735_776_000))  # 2025-01-02 00:00:00 UTC
+            first_write = note.stat()
             self.assertEqual(len(collect_claude(root / "claude", root, current)), 1)
             note.write_text(json.dumps({**record, "lastFocusedAt": current}))
-            os.utime(note, ns=(1, 1))
+            os.utime(note, (1_735_689_600, 1_735_689_600))  # 2025-01-01 00:00:00 UTC，比第一处早一天
+            second_write = note.stat()
+            assert second_write.st_mtime_ns < first_write.st_mtime_ns, "后一次写入的修改时间应更早"
+            assert second_write.st_size == first_write.st_size, "两次写入应同长"
             self.assertEqual(collect_claude(root / "claude", root, current), [])
 
 

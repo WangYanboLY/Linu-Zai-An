@@ -147,8 +147,8 @@ sealed class PetApp : Application
     /// <summary>Tells the user once about every new answer and request.</summary>
     void Announce()
     {
-        static string Key(AgentTask task) => $"{task.Id} {task.AnswerRevision} {task.Reason}";
-        var waiting = store.Tasks.Tasks.Where(task => task.Lane is "answers" or "attention" && Sources.IsKnown(task.Source)).ToList();
+        static string Key(AgentTask task) => PendingAnswers.NoticeKey(task);
+        var waiting = PendingAnswers.Project(store.Tasks.Tasks).Where(task => task.Lane is "answers" or "attention" && Sources.IsKnown(task.Source)).ToList();
         var ready = announced != null;
         if (announced == null)
         {

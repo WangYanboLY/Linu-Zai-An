@@ -50,9 +50,435 @@ static class Tests
         if (!passed) failures++;
     }
 
+    static void PendingAnswerTests()
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "agentpet-pending-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            PendingTwoLanes(folder, "running");
+            PendingTwoLanes(folder, "attention");
+            PendingReloads(folder);
+            PendingMalformed(folder);
+            PendingAccounts(folder);
+            PendingRegular(folder);
+            PendingSignature(folder);
+            PendingFields();
+            PendingNotices();
+            PendingBroken(folder);
+            PendingDamaged(folder);
+            PendingOldReading(folder);
+            PendingSequences(folder);
+        }
+        finally
+        {
+            Directory.Delete(folder, true);
+        }
+    }
+
+    // 原始一行，主行和旧答各计一条；收掉一边，另一边不动。
+    static void PendingTwoLanes(string folder, string lane)
+    {
+        var tasks = PendingLoad(folder, PendingJson("codex:demo", lane, PendingNested("r1")));
+        var fresh = new Handled(Path.Combine(folder, lane + "-fresh.json"));
+        var handled = new Handled(Path.Combine(folder, lane + "-handled.json"));
+        var read = new ReadAnswers(Path.Combine(folder, lane + "-read.json"));
+        Check(tasks.Count == 1, lane + "：原始任务仍是一行");
+        Check(PendingCounts(tasks, lane, handled, read) == "1/1", lane + "：主行和旧答各一条");
+
+        handled.Add(tasks[0]);
+        Check(PendingCounts(tasks, lane, handled, read) == "0/1", lane + "：处理主行后旧答还在");
+
+        read.Add(new[] { PendingAnswers.Project(tasks)[1] });
+        Check(PendingCounts(tasks, lane, fresh, read) == "1/0", lane + "：读过旧答后主行还在");
+        Check(PendingCounts(tasks, lane, handled, read) == "0/0", lane + "：两边都收掉就都不显示");
+    }
+
+    // 重载、换版、转主栏：读没读只跟完整 id 和版号走。
+    static void PendingReloads(string folder)
+    {
+        var path = Path.Combine(folder, "tasks.json");
+        var readPath = Path.Combine(folder, "read.json");
+        var store = new TaskStore(path);
+        var handled = new Handled(Path.Combine(folder, "handled.json"));
+        var read = new ReadAnswers(readPath);
+
+        PendingSave(store, path, 1, PendingJson("codex:demo", "running", PendingNested("r1")));
+        read.Add(new[] { PendingAnswers.Project(store.Tasks)[1] });
+        store.Reload();
+        Check(PendingCounts(store.Tasks, "running", handled, read) == "1/0", "重载：读过的仍算读过");
+        var reopened = new ReadAnswers(readPath);
+        Check(PendingCounts(store.Tasks, "running", handled, reopened) == "1/0", "重开已读记录：读过的仍算读过");
+
+        PendingSave(store, path, 2, PendingJson("codex:demo", "running", PendingNested("r2")));
+        Check(PendingCounts(store.Tasks, "running", handled, read) == "1/1", "换版：新版重新计一条");
+
+        PendingSave(store, path, 3, PendingJson("codex:demo", "answers", ",'answer_revision':'r2'"));
+        Check(PendingCounts(store.Tasks, "running", handled, read) == "0/1", "转主栏：没读过的仍是一条");
+
+        PendingSave(store, path, 4, PendingJson("codex:demo", "answers", ",'answer_revision':'r1'"));
+        Check(PendingCounts(store.Tasks, "running", handled, read) == "0/0", "转主栏：同版读过的不再出现");
+    }
+
+    // 没有嵌套，或嵌套缺项、空版、时间无效：只有主行，不制造回答。
+    static void PendingMalformed(string folder)
+    {
+        var handled = new Handled(Path.Combine(folder, "malformed-handled.json"));
+        var read = new ReadAnswers(Path.Combine(folder, "malformed-read.json"));
+        var cases = new[]
+        {
+            "",
+            ",'pending_answer':null",
+            ",'pending_answer':{}",
+            ",'pending_answer':{'at':'2030-01-01T01:00:00Z'}",
+            ",'pending_answer':{'revision':null,'at':'2030-01-01T01:00:00Z'}",
+            ",'pending_answer':{'revision':'','at':'2030-01-01T01:00:00Z'}",
+            ",'pending_answer':{'revision':'  ','at':'2030-01-01T01:00:00Z'}",
+            ",'pending_answer':{'revision':'r1'}",
+            ",'pending_answer':{'revision':'r1','at':null}",
+            ",'pending_answer':{'revision':'r1','at':''}",
+            ",'pending_answer':{'revision':'r1','at':'昨天'}",
+            ",'pending_answer':{'revision':'r1','at':'2030-02-30T01:00:00Z'}",
+        };
+        foreach (var pending in cases)
+        {
+            var tasks = PendingLoad(folder, PendingJson("codex:demo", "running", pending));
+            Check(PendingCounts(tasks, "running", handled, read) == "1/0", "只有主行：" + pending);
+        }
+
+        // 小数秒和时区偏移都是正常写法，不能误挡。
+        foreach (var at in new[] { "2030-01-01T01:00:00.25Z", "2030-01-01T09:00:00+08:00" })
+        {
+            var tasks = PendingLoad(folder, PendingJson("codex:demo", "running",
+                ",'pending_answer':{'revision':'r1','at':'" + at + "'}"));
+            Check(PendingCounts(tasks, "running", handled, read) == "1/1", "正常时刻：" + at);
+        }
+    }
+
+    // 尾号相同、账号前缀不同的两条互不影响；没有链接的不借别人的。
+    static void PendingAccounts(string folder)
+    {
+        var handled = new Handled(Path.Combine(folder, "accounts-handled.json"));
+        var read = new ReadAnswers(Path.Combine(folder, "accounts-read.json"));
+        var tasks = PendingLoad(folder,
+            PendingJson("codex:a:7", "running", PendingNested("r1") + ",'url':'https://example.invalid/a'"),
+            PendingJson("codex:b:7", "running", PendingNested("r1")));
+        var rows = PendingAnswers.Project(tasks);
+        Check(rows.Count == 4 && rows[2].Id == "codex:a:7" && rows[3].Id == "codex:b:7", "账号：投影保留完整 id");
+        Check(rows[2].Url == "https://example.invalid/a" && rows[3].Url == null, "链接：没有就空着");
+        Check(PendingAnswers.NoticeKey(rows[2]) != PendingAnswers.NoticeKey(rows[3]), "账号：通知键分开");
+
+        read.Add(new[] { rows[2] });
+        Check(PendingCounts(tasks, "running", handled, read) == "2/1", "账号：读了一个，另一个还在");
+        Check(!PendingAnswers.Unread(rows[2], handled, read), "账号：读过的是第一个");
+        Check(PendingAnswers.Unread(rows[3], handled, read), "账号：没读的是第二个");
+    }
+
+    // 常规 answers 照旧：带着嵌套也只有一条，仍受已处理和已读两项判定。
+    static void PendingRegular(string folder)
+    {
+        var tasks = PendingLoad(folder, PendingJson("codex:demo", "answers",
+            ",'answer_revision':'r1'" + PendingNested("r1")));
+        var fresh = new Handled(Path.Combine(folder, "regular-fresh.json"));
+        var handled = new Handled(Path.Combine(folder, "regular-handled.json"));
+        var unread = new ReadAnswers(Path.Combine(folder, "regular-unread.json"));
+        var read = new ReadAnswers(Path.Combine(folder, "regular-read.json"));
+        handled.Add(PendingTask("running", null, null, null));
+        read.Add(tasks);
+        Check(PendingAnswers.Project(tasks).Count == 1, "常规 answers：不再投影");
+        Check(PendingCounts(tasks, "running", fresh, unread) == "0/1", "常规 answers：仍是一条");
+        Check(PendingCounts(tasks, "running", fresh, read) == "0/0", "常规 answers：读过就不显示");
+        Check(PendingCounts(tasks, "running", handled, unread) == "0/0", "常规 answers：id 已处理也不显示，与原判定相同");
+    }
+
+    // 主行不变、只有嵌套变化时，签名也要变，界面才会刷新。
+    static void PendingSignature(string folder)
+    {
+        var read = new ReadAnswers(Path.Combine(folder, "signature-read.json"));
+        var tasks = PendingLoad(folder, PendingJson("codex:demo", "running", PendingNested("r1")));
+        var same = PendingLoad(folder, PendingJson("codex:demo", "running", PendingNested("r1")));
+        var newer = PendingLoad(folder, PendingJson("codex:demo", "running", PendingNested("r2")));
+        var later = PendingLoad(folder, PendingJson("codex:demo", "running",
+            ",'pending_answer':{'revision':'r1','at':'2030-01-01T01:00:30Z'}"));
+        var none = PendingLoad(folder, PendingJson("codex:demo", "running", ""));
+        var before = PendingAnswers.Signature(tasks, read);
+        Check(before == PendingAnswers.Signature(same, read), "签名：没变化就不变");
+        Check(before != PendingAnswers.Signature(newer, read), "签名：只换嵌套版号");
+        Check(before != PendingAnswers.Signature(later, read), "签名：只换嵌套时刻");
+        Check(before != PendingAnswers.Signature(none, read), "签名：嵌套消失");
+        read.Add(new[] { PendingAnswers.Project(tasks)[1] });
+        Check(before != PendingAnswers.Signature(tasks, read), "签名：读过之后");
+    }
+
+    // 投影只带该带的字段，主行不改。
+    static void PendingFields()
+    {
+        var task = PendingTask("attention", null, "等你确认", "r1");
+        var rows = PendingAnswers.Project(new[] { task });
+        var answer = rows[1];
+        Check(answer.Id == task.Id && answer.Source == task.Source && answer.Title == task.Title, "投影：保留 id、来源、标题");
+        Check(answer.FamilyId == task.FamilyId && answer.Family == task.Family, "投影：保留 family");
+        Check(answer.TopicLabel == task.TopicLabel && answer.Url == task.Url, "投影：保留主题和链接");
+        Check(answer.Revision == "r1" && answer.UpdatedAt == "2030-01-01T01:00:00Z", "投影：用嵌套的版号和时刻");
+        Check(answer.Lane == "answers" && answer.Status == "idle", "投影：进 answers 栏，状态 idle");
+        Check(answer.Reason == null && answer.Completed == null && answer.Total == null, "投影：不带主行的 reason 和进度");
+        Check(rows[0] == task && task.Lane == "attention" && task.Reason == "等你确认", "投影：主行还是原来那一行");
+        Check(task.Completed == 2 && task.Total == 5, "投影：主行进度没有改动");
+        Check(PendingAnswers.Project(rows).Count == 2, "投影：对投影后的列表再投影，不会多出一条");
+    }
+
+    // 同一版回答换栏不补发；attention 和没有版号的旧回答仍按原键。
+    static void PendingNotices()
+    {
+        var nested = PendingNestedKey("running", null, "r1");
+        Check(nested == PendingNestedKey("attention", "等你确认", "r1"), "通知键：主行换栏，旧答不变");
+        Check(nested == PendingMainKey("answers", "r1", "已答复", null), "通知键：嵌套与常规同版相同");
+        Check(nested != PendingMainKey("answers", "r2", null, null), "通知键：换版不同");
+
+        var attention = PendingMainKey("attention", null, "等你确认", "r1");
+        Check(nested != attention, "通知键：attention 主行另算");
+        Check(attention != PendingMainKey("attention", null, "等你授权", "r1"), "通知键：attention 换 reason 仍算新的");
+        Check(attention == PendingMainKey("attention", null, "等你确认", "r2"), "通知键：attention 不受嵌套影响");
+        Check(PendingMainKey("answers", null, "甲", null) != PendingMainKey("answers", null, "乙", null), "通知键：无版号的旧回答仍带 reason");
+    }
+
+    // pending_answer 写成别的形状：只丢它自己，两条主行都在，写对的那条照常多一条旧答。
+    static void PendingBroken(string folder)
+    {
+        var shapes = new[]
+        {
+            "true",
+            "33",
+            "'x'",
+            "[1]",
+            "{'revision':17,'at':'2030-01-01T01:00:00Z'}",
+            "{'revision':{'id':'r1'},'at':'2030-01-01T01:00:00Z'}",
+            "{'revision':'r1','at':['2030-01-01T01:00:00Z']}",
+        };
+        foreach (var shape in shapes)
+        {
+            var bad = PendingJson("codex:bad", "running", ",'pending_answer':" + shape);
+            var nested = PendingJson("codex:other", "running", PendingNested("r1"));
+            var plain = PendingJson("codex:other", "running", "");
+            foreach (var seeded in new[] { false, true })
+            {
+                var what = (seeded ? "先有一帧再读：" : "首读：") + shape;
+                Check(PendingFrame(folder, seeded, bad, nested) == "running codex:bad|running codex:other|answers codex:other r1",
+                    what + "，两条主行，加 other 的一条旧答");
+                Check(PendingFrame(folder, seeded, bad, plain) == "running codex:bad|running codex:other",
+                    what + "，只有两条主行");
+            }
+        }
+    }
+
+    // 整份损坏：留着上一帧；从没读成过就仍没有快照。两种都不往外抛。
+    static void PendingDamaged(string folder)
+    {
+        foreach (var text in new[] { "", "oops", "{\"tasks\":[{\"id\":\"codex:de" })
+        {
+            var what = text == "" ? "空文件" : text;
+            var path = PendingPath(folder);
+            var store = new TaskStore(path);
+            PendingWrite(path, 0, text);
+            store.Reload();
+            Check(PendingRows(store) == "没有快照", "首读就损坏，不算读到：" + what);
+
+            PendingSave(store, path, 1, PendingJson("codex:demo", "running", PendingNested("r1")));
+            PendingWrite(path, 2, text);
+            store.Reload();
+            Check(PendingRows(store) == "running codex:demo|answers codex:demo r1", "整份损坏，留着上一帧：" + what);
+        }
+    }
+
+    // 换了读法，旧格式的字段、缺文件和共享方式都与原来一样。
+    static void PendingOldReading(string folder)
+    {
+        var task = PendingLoad(folder, PendingJson("codex:demo", "attention",
+            ",'topic_label':' 甲 & <乙> ','url':'','reason':'\\u7b49\\u4f60\\n\\ud83d\\ude00','answer_revision':'r1',"
+            + "'completed':2,'total':5,'别的 键':{'a':[1,null,true]}"))[0];
+        Check(task.TopicLabel == " 甲 & <乙> " && task.Url == "", "旧格式：符号、空格、空串不变");
+        Check(task.Reason == "等你\n😀", "旧格式：转义字符不变");
+        Check(task.Completed == 2 && task.Total == 5 && task.AnswerRevision == "r1", "旧格式：进度和版号不变");
+        Check(PendingAnswers.Read(PendingPath(folder)) == null, "没有文件：读出空值");
+
+        var path = PendingPath(folder);
+        var store = new TaskStore(path);
+        PendingSave(store, path, 0, PendingJson("codex:seed", "running", ""));
+        PendingWrite(path, 1, PendingFile(PendingJson("codex:demo", "running", "")));
+        using (new FileStream(path, FileMode.Open, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            store.Reload();
+        }
+        Check(PendingRows(store) == "running codex:demo", "写入方还开着文件：照样读到新的一帧");
+    }
+
+    // 通告序列：每帧都写文件、重载、投影，数字是逐帧的提醒次数。
+    static void PendingSequences(string folder)
+    {
+        var handled = new Handled(Path.Combine(folder, "sequence-handled.json"));
+        var read = new ReadAnswers(Path.Combine(folder, "sequence-read.json"));
+        var idle = PendingJson("codex:demo", "running", "");
+        var nested = PendingJson("codex:demo", "running", PendingNested("r1"));
+        var regular = PendingJson("codex:demo", "answers", ",'answer_revision':'r1','reason':'已答复'");
+        Check(PendingSent(folder, handled, read, idle, regular, nested, regular) == "0 1 0 0", "通告：常规转嵌套再转回，只提醒一次");
+        Check(PendingSent(folder, handled, read, idle, nested, regular, nested) == "0 1 0 0", "通告：嵌套转常规再转回，只提醒一次");
+        Check(PendingSent(folder, handled, read, nested, regular, nested) == "0 0 0", "通告：冷启时已有的，换栏也不补发");
+
+        foreach (var reason in new[] { "", "null", "''" })
+        {
+            var more = ",'answer_revision':'r1'" + (reason == "" ? "" : ",'reason':" + reason);
+            var asking = PendingJson("codex:demo", "attention", more);
+            var both = PendingJson("codex:demo", "attention", more + PendingNested("r1"));
+            var what = "通告：同版 attention 的 reason " + (reason == "" ? "没写" : "是 " + reason);
+            foreach (var answer in new[] { regular, nested })
+            {
+                var kind = answer == nested ? "嵌套答" : "常规答";
+                Check(PendingSent(folder, handled, read, idle, asking, answer, asking) == "0 1 1 0", what + "，先它后" + kind + "，各一次");
+                Check(PendingSent(folder, handled, read, idle, answer, asking, answer) == "0 1 1 0", what + "，先" + kind + "后它，各一次");
+            }
+            Check(PendingSent(folder, handled, read, idle, both, both) == "0 2 0", what + "，同一帧里各一次，重复帧不补发");
+            Check(PendingSent(folder, handled, read, both, asking, regular) == "0 0 0", what + "，冷启时已有的都不发");
+        }
+
+        var confirm = PendingJson("codex:demo", "attention", ",'reason':'等你确认'" + PendingNested("r1"));
+        var grant = PendingJson("codex:demo", "attention", ",'reason':'等你授权'" + PendingNested("r1"));
+        Check(PendingSent(folder, handled, read, idle, confirm, grant, confirm) == "0 2 1 0", "通告：attention 改原因再提醒，旧答不跟着重发");
+        var first = PendingJson("codex:demo", "answers", ",'reason':'甲'");
+        var second = PendingJson("codex:demo", "answers", ",'reason':'乙'");
+        Check(PendingSent(folder, handled, read, idle, first, second, first) == "0 1 1 0", "通告：没有版号的旧回答仍按 reason 区分");
+        var newer = PendingJson("codex:demo", "running", PendingNested("r2"));
+        var newerRegular = PendingJson("codex:demo", "answers", ",'answer_revision':'r2'");
+        Check(PendingSent(folder, handled, read, idle, nested, newer, newerRegular) == "0 1 1 0", "通告：换版再提醒一次，转成常规不补发");
+
+        handled.Add(PendingTask("running", null, null, null));
+        read.Add(new[] { PendingAnswers.Project(PendingLoad(folder, nested))[1] });
+        Check(PendingSent(folder, handled, read, idle, nested, newer) == "0 0 1", "通告：读过的不提醒；主行处理过，新版旧答仍提醒");
+    }
+
+    static string PendingMainKey(string lane, string? revision, string? reason, string? pending) =>
+        PendingAnswers.NoticeKey(PendingTask(lane, revision, reason, pending));
+
+    static string PendingNestedKey(string lane, string? reason, string pending) =>
+        PendingAnswers.NoticeKey(PendingAnswers.Project(new[] { PendingTask(lane, null, reason, pending) })[1]);
+
+    // 主栏和 answers 栏的条数，写成“1/1”。
+    static string PendingCounts(IReadOnlyList<AgentTask> tasks, string lane, Handled handled, ReadAnswers read)
+    {
+        var overview = new Overview(tasks, handled, read);
+        return PendingCount(overview, lane) + "/" + PendingCount(overview, "answers");
+    }
+
+    static int PendingCount(Overview overview, string key)
+    {
+        foreach (var lane in Lanes.All)
+        {
+            if (Lanes.Key(lane) == key) return overview.Count(lane);
+        }
+        throw new InvalidOperationException("没有这一栏：" + key);
+    }
+
+    // 写一帧再读，返回看到的各行；seeded 表示先读成过只有 seed 的一帧。
+    static string PendingFrame(string folder, bool seeded, params string[] rows)
+    {
+        var path = PendingPath(folder);
+        var store = new TaskStore(path);
+        if (seeded) PendingSave(store, path, 0, PendingJson("codex:seed", "running", ""));
+        PendingSave(store, path, 1, rows);
+        return PendingRows(store);
+    }
+
+    // 投影后的各行，写成“running codex:demo|answers codex:demo r1”。
+    static string PendingRows(TaskStore store)
+    {
+        if (!store.HasSnapshot) return "没有快照";
+        var rows = new List<string>();
+        foreach (var task in PendingAnswers.Project(store.Tasks))
+        {
+            rows.Add(task.Lane + " " + task.Id + (task.AnswerRevision == null ? "" : " " + task.AnswerRevision));
+        }
+        return string.Join("|", rows);
+    }
+
+    // 照 Announce 的次序逐帧数提醒，写成“0 1 0”：第一帧只记键，之后首次加入且未读才算一次。
+    static string PendingSent(string folder, Handled handled, ReadAnswers read, params string[] frames)
+    {
+        var path = PendingPath(folder);
+        var store = new TaskStore(path);
+        var seen = new HashSet<string>();
+        var counts = new List<string>();
+        foreach (var frame in frames)
+        {
+            PendingSave(store, path, counts.Count, frame);
+            var sent = 0;
+            foreach (var task in PendingAnswers.Project(store.Tasks))
+            {
+                if (task.Lane is "answers" or "attention" && Sources.IsKnown(task.Source)
+                    && seen.Add(PendingAnswers.NoticeKey(task))
+                    && counts.Count > 0 && PendingAnswers.Unread(task, handled, read)) sent++;
+            }
+            counts.Add(sent.ToString());
+        }
+        return string.Join(" ", counts);
+    }
+
+    // 每次写进一个新文件，不受读取缓存影响。
+    static IReadOnlyList<AgentTask> PendingLoad(string folder, params string[] rows)
+    {
+        var path = PendingPath(folder);
+        var store = new TaskStore(path);
+        PendingSave(store, path, 0, rows);
+        return store.Tasks;
+    }
+
+    static void PendingSave(TaskStore store, string path, int minute, params string[] rows)
+    {
+        PendingWrite(path, minute, PendingFile(rows));
+        store.Reload();
+    }
+
+    // 重写同一文件；修改时间逐次后移，读取端若按时间判断缓存也看得出变化。
+    static void PendingWrite(string path, int minute, string text)
+    {
+        File.WriteAllText(path, text);
+        File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddMinutes(minute));
+    }
+
+    static string PendingPath(string folder) => Path.Combine(folder, Guid.NewGuid().ToString("N") + ".json");
+
+    static string PendingFile(params string[] rows) =>
+        "{\"generated_at\":\"2030-01-01T01:02:00Z\",\"tasks\":[" + string.Join(",", rows) + "]}";
+
+    // 一行任务的 JSON；单引号只为好读，最后换成双引号。
+    static string PendingJson(string id, string lane, string more) =>
+        ("{'id':'" + id + "','source':'Codex','family_id':'m','family':'纸样','title':'封面','status':'working',"
+        + "'lane':'" + lane + "','updated_at':'2030-01-01T01:01:30Z'" + more + "}").Replace('\'', '"');
+
+    static string PendingNested(string revision) =>
+        ",'pending_answer':{'revision':'" + revision + "','at':'2030-01-01T01:00:00Z','evidence':'unread'}";
+
+    static AgentTask PendingTask(string lane, string? revision, string? reason, string? pending) => new AgentTask
+    {
+        Id = "codex:demo",
+        Source = "Codex",
+        FamilyId = "m",
+        Family = "纸样",
+        TopicLabel = "封面稿",
+        Title = "封面",
+        Url = "https://example.invalid/demo",
+        Lane = lane,
+        Status = "working",
+        Reason = reason,
+        AnswerRevision = revision,
+        UpdatedAt = "2030-01-01T01:01:30Z",
+        Completed = 2,
+        Total = 5,
+        PendingAnswer = pending == null ? null : new PendingAnswer { Revision = pending, At = "2030-01-01T01:00:00Z" },
+    };
+
     static void Rules(string testHome)
     {
         if (Storage.Home != testHome) throw new InvalidOperationException("Draw needs its isolated test folder");
+        PendingAnswerTests();
         var id = Guid.NewGuid().ToString();
         Check(Links.ForTask("codex:" + id, "Codex", null) == "codex://threads/" + id, "Codex conversations open by their ID");
         Check(Links.ForTask("claude-code:x", "Claude", "claude://code/continue?session=local_" + id) != null, "Claude Code sessions open in the desktop app");

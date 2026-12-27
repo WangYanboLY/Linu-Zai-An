@@ -36,7 +36,7 @@ sealed class Store
         };
     }
 
-    public bool Unread(AgentTask task) => !Handled.Contains(task.Id) && !Read.Contains(task);
+    public bool Unread(AgentTask task) => PendingAnswers.Unread(task, Handled, Read);
 
     // One cue per incoming batch. Previewing a theme never enters this path.
     public void ObserveAnswers(IEnumerable<AgentTask> waiting, DateTimeOffset launched, bool ready)
@@ -136,7 +136,8 @@ sealed class Dashboard : UserControl
 
     string Signature() => string.Join("\n",
         [.. store.Tasks.Tasks.Select(task => $"{task.Id}|{task.Lane}|{task.DisplayTitle}|{task.Reason}|{task.Project}|{task.UpdatedAt}|{task.Progress}|{task.Status}"),
-         store.Tasks.Message, store.Tasks.IsStale.ToString(), store.Library.Version.ToString()]);
+         store.Tasks.Message, store.Tasks.IsStale.ToString(), store.Library.Version.ToString()])
+        + "\n" + PendingAnswers.Signature(store.Tasks.Tasks, store.Read);
 
     /// <summary>Puts the whole panel in the current theme.</summary>
     public void Dress()
