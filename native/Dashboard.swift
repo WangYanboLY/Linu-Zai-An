@@ -31,6 +31,7 @@ final class DashboardRoute: ObservableObject {
 struct ConversationVisit: Equatable {
     let link: WorkLink
     let work: WorkItem
+    var step: String? = nil
     var id: String { WorkLink.canonical(link.id) }
 }
 
@@ -51,6 +52,7 @@ struct DashboardView: View {
 
     @State private var page: DashboardPage = .conversations
     @State private var focus: String?
+    @State private var returnStep: String?
     @State private var visit: ConversationVisit?
     @State private var category: SourceCategory = .claude
     @State private var query = ""
@@ -76,7 +78,7 @@ struct DashboardView: View {
                     case .conversations: conversationList(overview)
                     case .work:
                         WorkPage(work: work, library: library, tasks: store.tasks, focus: $focus,
-                                 onOpen: open, onLocate: locate, source: source, onFinish: finish,
+                                 onOpen: open, onLocate: locate, returnStep: returnStep, source: source, onFinish: finish,
                                  isHandled: { $0.conversation.map(resolutions.isResolved) ?? false },
                                  empty: AnyView(empty(overview.count(.attention) > 0
                                      ? "\(overview.count(.attention)) 个对话需要处理" : "还没有任务")))
@@ -204,7 +206,7 @@ struct DashboardView: View {
 
     /// Stays above the list, so the work is one click away however far it is scrolled.
     private func wayBack(_ visit: ConversationVisit) -> some View {
-        Button { showWork(visit.work.id) } label: {
+        Button { showWork(visit.work.id, returningTo: visit.step) } label: {
             HStack(spacing: 8) {
                 PanelIcon(.right).rotationEffect(.degrees(180)).frame(width: 12, height: 14)
                 PanelText("回到任务", bold: true).fixedSize()
@@ -231,7 +233,7 @@ struct DashboardView: View {
             VStack(alignment: .leading, spacing: 12) {
                 // A conversation that neither runs nor waits has no card below.
                 if let visit, !listed.contains(visit.id) {
-                    LocatedCard(link: visit.link, works: work.items(of: visit.link.id), onWork: showWork,
+                    LocatedCard(link: visit.link, works: work.items(of: visit.link.id), onWork: { showWork($0, from: visit.link.id) },
                                 onOpen: destination(of: visit.link) == nil ? nil : { open(visit.link) })
                         .overlay { VisitMark() }
                         .id(visit.id)
@@ -246,7 +248,7 @@ struct DashboardView: View {
                         let link = conversation(of: event), works = work.items(of: event)
                         RequestCard(event: event, source: link.map { SourceStyle.label($0.source, id: $0.id) },
                                     title: link?.name(nil) ?? (works.count == 1 ? works[0].title : "未命名对话"),
-                                    works: works, onWork: showWork, onOpen: source(event)) { finish(event) }
+                                    works: works, onWork: { showWork($0, from: event.conversation) }, onOpen: source(event)) { finish(event) }
                     }
                     ForEach(waiting) { card($0, .attention) }
                 }
@@ -275,7 +277,7 @@ struct DashboardView: View {
     }
 
     private func card(_ task: AgentTask, _ lane: Lane) -> some View {
-        ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: showWork,
+        ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: { showWork($0, from: task.id) },
                          onOpen: { open(task) }, onTick: { tick(task) })
             .overlay { if visit?.id == WorkLink.canonical(task.id) { VisitMark() } }
             .id(lane == .answers && store.tasks.contains(where: { $0.id == task.id && $0.pendingAnswer != nil })
@@ -468,18 +470,20 @@ struct DashboardView: View {
     private func follow() {
         visit = nil
         page = route.page
+        returnStep = nil
         focus = route.work
     }
 
-    private func showWork(_ id: String) {
+    private func showWork(_ id: String, from conversation: String? = nil, returningTo step: String? = nil) {
+        returnStep = step ?? conversation.flatMap { work.goals.step(in: id, conversation: $0) }
         visit = nil
         page = .work
         focus = id
     }
 
     /// Shows one conversation of a work item without leaving the panel.
-    private func locate(_ link: WorkLink, from item: WorkItem) {
-        let next = ConversationVisit(link: link, work: item)
+    private func locate(_ link: WorkLink, from item: WorkItem, step: String?) {
+        let next = ConversationVisit(link: link, work: item, step: step)
         let recent = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions).recentAnswers
         if recent.contains(where: { WorkLink.canonical($0.id) == next.id }) { showRecent = true }
         visit = next

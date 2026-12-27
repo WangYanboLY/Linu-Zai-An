@@ -126,7 +126,7 @@ final class DispatchSummary: ObservableObject {
 
 // MARK: File
 
-private enum DispatchFile {
+enum DispatchFile {
     static let limit = 4 * 1024 * 1024
 
     struct Stamp: Equatable {

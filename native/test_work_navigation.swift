@@ -22,6 +22,7 @@ struct WorkNavigationTests {
         progress()
         overflow()
         shelf()
+        try! registeredGoals()
         links()
         suggestions()
         pictures()
@@ -233,6 +234,65 @@ struct WorkNavigationTests {
         precondition(shelf.shownHistory(with: []).count == 60 && store.item("旧名")?.id == "n")
     }
 
+    /// A registration is authoritative even when empty, but never edits the original navigation links.
+    static func registeredGoals() throws {
+        let dir = folder.appendingPathComponent("registered-goals")
+        let live = store("registered-goals", [
+            work("dispatch:cover","旧封面",of:2,in:["codex:one"]),
+            work("dispatch:pages","内页",in:["codex:two"]),
+            work("result:legacy","过往条目",in:["codex:third"])
+        ], [event("open","question","旧问题",minute:1,["result:legacy"],in:"codex:third"),
+            event("proof","ready","旧成果",minute:2,["result:legacy"],in:"codex:third")])
+        let path = dir.appendingPathComponent("AISys-Local/调度/任务归属.json")
+        try FileManager.default.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
+        func load(_ source:String,_ count:Int) throws {
+            try Data(source.utf8).write(to:path,options:.atomic)
+            precondition(live.refresh(now:start.addingTimeInterval(3600)).isEmpty)
+            let list = WorkShelf(work:live,now:start)
+            let preview = TaskBrief(tasks:[],work:live,inbox:AnswerInbox(),resolutions:resolutions("registered-goals"),now:start)
+            precondition(list.current.map(\.id) == preview.lines.map(\.id) && preview.taskCount == count)
+            precondition(list.loose.count == 2 && Set(list.loose.map(\.id)) == ["open","proof"])
+        }
+        let first = """
+        {"goals":[{"task_id":"cover","title":"出版画册","status":"在办","phase":"等录音","steps":[
+          {"task_id":"cover","step_id":"one","title":"画封面","source_task_id":"cover","conversation_ids":["codex:one","codex:shared"]},
+          {"task_id":"cover","step_id":"two","title":"排内页","source_task_id":"pages","conversation_ids":["codex:two","codex:shared"]}]}],
+         "closed_goals":[{"task_id":"past","title":"旧稿","status":"已验收","steps":[
+          {"task_id":"past","step_id":"before","source_task_id":"pages"}]}]}
+        """
+        try load(first,1)
+        let group = live.item("dispatch:pages")!
+        precondition(group.id == "goal:cover" && live.item("goal:past")?.state == .done)
+        precondition(WorkShelf(work:live,now:start).current.first?.progress == "等录音")
+        let visit = ConversationVisit(link:WorkLink(id:"codex:two",source:"Codex",title:"排内页",url:nil),
+                                      work:group,step:"two")
+        precondition(visit.step == "two")
+        precondition(live.goals.step(in:group.id,conversation:"codex:one") == "one")
+        precondition(live.goals.step(in:group.id,conversation:"codex:two") == "two")
+        precondition(live.goals.step(in:group.id,conversation:"codex:shared") == nil)
+        precondition(live.goals.step(in:group.id,conversation:"codex:unrelated") == nil)
+        // The person who made a delivery and the person checking it are different people.
+        let waiting = first.replacingOccurrences(of: #""title":"画封面""#,
+            with: #""title":"画封面","status":"待验","claimants":["小江"],"phase":"样件已交，等小禾验色""#)
+            .replacingOccurrences(of: #""title":"排内页""#, with: #""title":"排内页","status":"待验""#)
+        try load(waiting,1)
+        let seen = live.goals.details(group.id)!
+        precondition(seen.steps.map(\.status) == ["等小禾验色","待验"])
+        precondition(seen.steps.map(\.claimants) == [["小江"],[]])
+        precondition(live.goals.groups[group.id]?.steps.map(\.status) == ["待验","待验"])
+        precondition(WorkShelf(work:live,now:start).current.first?.progress == "等录音")
+        try load(first.replacingOccurrences(of:"closed_goals",with:"ignore").replacingOccurrences(
+            of:"\"goals\":[",with:"\"goals\":[{\"task_id\":\"rival\",\"title\":\"另一个交付\",\"status\":\"在办\",\"steps\":[{\"task_id\":\"rival\",\"step_id\":\"third\",\"source_task_id\":\"pages\"}]},"),2)
+        precondition(live.item("dispatch:pages")?.id == "dispatch:pages")
+        try load("{\"goals\":[]}",0)
+        try load(first,1)
+        try FileManager.default.removeItem(at:path)
+        precondition(live.refresh(now:start).isEmpty && !live.goals.registered)
+        try Data("{bad".utf8).write(to:path,options:.atomic)
+        precondition(live.refresh(now:start).isEmpty && !live.goals.registered)
+        precondition(live.item("dispatch:pages")?.id == "dispatch:pages")
+    }
+
     /// Taking a link away and putting it back leaves everything as it was.
     static func links() {
         let store = store("links", [work("a", "甲事", in: ["codex:1", "codex:2"], aliases: ["a0"])], [])
@@ -343,7 +403,7 @@ struct WorkNavigationTests {
             window.isReleasedWhenClosed = false
             let view = NSHostingView(rootView: WorkPage(
                 work: store, library: ConversationLibrary(), tasks: [], focus: Binding(get: { focus }, set: { focus = $0 }),
-                onOpen: { _ in }, onLocate: { _, _ in }, source: { _ in {} }, onFinish: { _ in }, isHandled: { _ in false },
+                onOpen: { _ in }, onLocate: { _, _, _ in }, source: { _ in {} }, onFinish: { _ in }, isHandled: { _ in false },
                 empty: AnyView(EmptyView()))
                 .frame(width: size.width, height: size.height).background(Color.white)
                 .environment(\.panelTheme, PanelTheme.pixel.stationery).environment(\.deskReading, true).environment(\.colorScheme, .light))
@@ -362,13 +422,13 @@ struct WorkNavigationTests {
         for word in ["底色", "加页", "对话", "Codex", "合成"] { precondition(!top.contains(word), "\(word) in \(top)") }
         // Two items share a conversation; each way back leads to its own.
         let first = show("dispatch:a", "任务页-画封面"), second = show("dispatch:p", "任务页-排目录")
-        precondition(first.contains("画封面") && first.contains("整理") && first.contains("对话"), first)
-        precondition(second.contains("目录") && second.contains("整理") && !second.contains("画封面"), second)
+        precondition(first.contains("画封面") && !first.contains("整理") && !first.contains("关联对话") && first.contains("对话"), first)
+        precondition(second.contains("目录") && !second.contains("整理") && !second.contains("关联对话") && !second.contains("画封面"), second)
         // What is finished stays closed until it is asked for.
         precondition(second.contains("历史") && !second.contains("旧事"), second)
         // Far down the history.
         let last = show("z", "任务页-历史")
-        precondition(last.contains("旧海报") && last.contains("整理"), last)
+        precondition(last.contains("旧海报") && !last.contains("整理") && !last.contains("关联对话"), last)
         _ = show("gone", "任务页-已不在")
         print("Work page opens and scrolls to the item asked for")
     }

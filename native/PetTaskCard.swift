@@ -121,9 +121,10 @@ struct TaskBrief: Equatable {
             }
         }
         var found: [(entry: Entry, at: String)] = work.items.compactMap { item in
+            guard !work.goals.registered || work.goals.groups[item.id] != nil else { return nil }
             let own = byWork[item.id] ?? [], first = own.first
             let lane: Lane? = first.map { $0.isResult ? .answers : .attention } ?? (item.state == .running ? .running : nil)
-            guard lane != nil || item.isOpen(now: now) else { return nil }
+            guard lane != nil || item.isOpen(now: now) || (item.state == .open && work.goals.groups[item.id] != nil) else { return nil }
             let chats = work.conversations(of: item).compactMap { chat($0.id, $0) }
             let caller = first?.chat.map(WorkLink.canonical)
             func order(_ chat: Chat) -> Int { WorkLink.canonical(chat.id) == caller ? 0 : (chat.lane != nil ? 1 : 2) }
@@ -268,6 +269,7 @@ extension TaskBrief {
             func isInHand(_ line: Line) -> Bool {
                 let item = line.item
                 if line.isOver { return false }
+                if work.goals.registered { return work.goals.groups[item.id] != nil }
                 if item.id.hasPrefix("dispatch:") {
                     // The dispatch list says "open" of work in hand too, just as of what is paused or not taken yet.
                     return item.state == .running || Line.short(item.stage) == "在办"
@@ -279,11 +281,12 @@ extension TaskBrief {
                 return hasDelivered(item)
             }
             func rank(_ line: Line) -> Int {
-                let part = line.item.id.hasPrefix("dispatch:") ? 0 : 3
+                let part = line.item.id.hasPrefix("dispatch:") || work.goals.groups[line.id] != nil ? 0 : 3
                 return part + (line.call == .attention ? 0 : (line.call == .answers ? 1 : 2))
             }
 
-            let lines = work.items.map { Line(item: $0, call: calls[$0.id]) }.sorted {
+            let lines = work.items.filter { !work.goals.registered || work.goals.groups[$0.id] != nil }
+                .map { Line(item: $0, call: calls[$0.id]) }.sorted {
                 (rank($0), $1.item.updatedAt ?? "", $0.id) < (rank($1), $0.item.updatedAt ?? "", $1.id)
             }
             // Records with the same id are one task. Only one in hand takes the id, so history never pushes it out.
@@ -386,8 +389,8 @@ struct TaskPreview: View {
                     }
                 }
                 HStack(spacing: 8) {
-                    PanelText(line.item.title, bold: true, limit: 1)
-                        .minimumScaleFactor(0.88)
+                    PanelText(line.item.title, bold: true, limit: 2)
+                        .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     if let count = line.count {
                         DeskMeter(completed: count.completed, total: count.total)

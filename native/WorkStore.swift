@@ -118,12 +118,17 @@ final class WorkStore: ObservableObject {
     private let recordURL: URL
     private let linksURL: URL
     private var snapshotStamp: Date?
+    @Published private(set) var goals = WorkGoals()
+    private let register: GoalRegister
+    private var originalItems: [WorkItem] = []
     private var collected: [WorkEvent] = []
     private var recordIsReadable = true
     private var linksAreReadable = true
     private var expiry: Task<Void, Never>?
 
-    init(directory: URL? = nil) {
+    init(directory: URL? = nil, assignments: GoalRegister? = nil) {
+        let root = directory ?? FileManager.default.homeDirectoryForCurrentUser
+        register = assignments ?? GoalRegister(root: root.appendingPathComponent("AISys-Local", isDirectory: true))
         let directory = directory ?? FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".agent-pet", isDirectory: true)
         snapshotURL = directory.appendingPathComponent("work.json")
@@ -140,16 +145,23 @@ final class WorkStore: ObservableObject {
 
     /// Takes the latest snapshot and returns the events the user has not been told about yet.
     func refresh(tasks: [AgentTask] = [], now: Date = Date()) -> [WorkEvent] {
+        let nextGoals = register.read(now: now)
+        var changed = nextGoals != goals
         let modified = (try? FileManager.default.attributesOfItem(atPath: snapshotURL.path))?[.modificationDate] as? Date
         if let modified, modified != snapshotStamp, let data = try? Data(contentsOf: snapshotURL) {
             let decoder = JSONDecoder()
             decoder.keyDecodingStrategy = .convertFromSnakeCase
             // Keep the last good snapshot when this one cannot be read.
             if let snapshot = try? decoder.decode(Snapshot.self, from: data) {
-                if items != snapshot.works { items = snapshot.works }
+                if originalItems != snapshot.works { originalItems = snapshot.works; changed = true }
                 collected = snapshot.events
                 snapshotStamp = modified
             }
+        }
+        if changed {
+            if goals != nextGoals { goals = nextGoals }
+            let rows = goals.rows(originalItems, links: correctedLinks)
+            if items != rows { items = rows }
         }
         var next = record
         let current = collected + waits(in: tasks, record: &next, now: now)
@@ -247,10 +259,17 @@ final class WorkStore: ObservableObject {
 
     // MARK: Which conversation belongs to which work
 
-    func item(_ id: String) -> WorkItem? { items.first { $0.id == id } ?? items.first { $0.names.contains(id) } }
+    func item(_ id: String) -> WorkItem? {
+        let key = goals.displayID(id)
+        return items.first { $0.id == key } ?? items.first { $0.names.contains(id) }
+    }
 
     /// The recorded conversations, with the user's corrections.
     func conversations(of item: WorkItem) -> [WorkLink] {
+        goals.groups[item.id] == nil ? correctedLinks(item) : item.conversations
+    }
+
+    private func correctedLinks(_ item: WorkItem) -> [WorkLink] {
         let removed = Set(item.names.flatMap { links.removed[$0] ?? [] })
         var known: Set<String> = []
         return (item.conversations + item.names.flatMap { links.added[$0] ?? [] }).filter {
@@ -266,6 +285,11 @@ final class WorkStore: ObservableObject {
 
     /// The work an event is about. Corrected links count; work nobody can name stays unassigned.
     func items(of event: WorkEvent) -> [WorkItem] {
+        let keys = Set(event.works.map(goals.displayID))
+        if !keys.isDisjoint(with: goals.groups.keys) {
+            // Explicit assignment survives a link correction in a different step of the same goal.
+            return items.filter { keys.contains($0.id) || !Set($0.names).isDisjoint(with: event.works) }
+        }
         guard let conversation = event.conversation else { return items.filter { !Set($0.names).isDisjoint(with: event.works) } }
         let linked = items(of: conversation)
         let named = linked.filter { !Set($0.names).isDisjoint(with: event.works) }

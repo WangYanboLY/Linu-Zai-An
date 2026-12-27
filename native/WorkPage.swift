@@ -12,7 +12,8 @@ struct WorkPage: View {
     /// Leaves for the conversation's own app or page.
     let onOpen: (WorkLink) -> Void
     /// Shows the conversation inside the panel, with the way back to this item.
-    let onLocate: (WorkLink, WorkItem) -> Void
+    let onLocate: (WorkLink, WorkItem, String?) -> Void
+    var returnStep: String? = nil
     /// Opens the conversation an event came from, nil when it has no address.
     let source: (WorkEvent) -> (() -> Void)?
     let onFinish: (WorkEvent) -> Void
@@ -24,6 +25,7 @@ struct WorkPage: View {
     private enum Fold { case others, history, quota }
 
     @State private var opened: Set<String> = []
+    @State private var destinationStep: WorkStepAnchor?
     @StateObject private var summary = DispatchSummary.shared
     @State private var showMissed = false
     @State private var fold: Fold?
@@ -58,12 +60,18 @@ struct WorkPage: View {
         guard let id else { return }
         // A notification may still use a name the item had before.
         guard let id = work.item(id)?.id else { focus = nil; return }
+        let anchor = returnStep.flatMap { step -> WorkStepAnchor? in
+            guard let group = work.goals.groups[id], group.steps.contains(where: { $0.stepID == step }) else { return nil }
+            return WorkStepAnchor(goal: group.taskID, step: step)
+        }
+        destinationStep = anchor
         opened.insert(id)
         if shelf.calling.contains(where: { $0.id == id }) { showMissed = true }
         if shelf.others.contains(where: { $0.id == id }) { fold = .others }
         if shelf.history.contains(where: { $0.id == id }) { fold = .history }
         DispatchQueue.main.async {
-            scroll.scrollTo(id, anchor: UnitPoint(x: 0, y: 0.045))
+            if let anchor { scroll.scrollTo(anchor, anchor: .top) }
+            else { scroll.scrollTo(id, anchor: UnitPoint(x: 0, y: 0.045)) }
             focus = nil
         }
     }
@@ -192,8 +200,9 @@ struct WorkPage: View {
                         pending: isOpen || line.call != nil ? work.pending(for: item) : [], tasks: tasks,
                         library: library, isOpen: isOpen, showsCalls: showsCalls,
                         onToggle: { if opened.remove(item.id) == nil { opened.insert(item.id) } },
-                        onOpen: onOpen, onLocate: { onLocate($0, item) }, source: source, onFinish: onFinish,
-                        onLink: { work.link($0, to: item) }, onUnlink: { work.unlink($0, from: item) })
+                        onOpen: onOpen, onLocate: { onLocate($0, item, $1) }, source: source, onFinish: onFinish,
+                        group: work.goals.details(item.id), goalLinks: work.goals,
+                        returnStep: destinationStep?.goal == work.goals.groups[item.id]?.taskID ? destinationStep?.step : nil)
     }
 }
 
@@ -226,15 +235,20 @@ struct WorkShelf {
         func rank(_ item: WorkItem) -> Int { waiting.contains(item.id) ? 0 : (item.state == .running ? 1 : 2) }
         func isCurrent(_ item: WorkItem) -> Bool {
             if rank(item) < 2 { return true }
+            if work.goals.groups[item.id] != nil { return item.state == .open }
             return item.isOpen(now: now)
         }
-        let sorted = work.items.sorted {
+        let visible = work.items.filter { !work.goals.registered || work.goals.groups[$0.id] != nil }
+        let sorted = visible.sorted {
             (rank($0), $1.updatedAt ?? "", $0.id) < (rank($1), $0.updatedAt ?? "", $1.id)
         }
         let active = sorted.filter { isCurrent($0) }
         self.active = active
         history = sorted.filter { !isCurrent($0) }.sorted { ($0.updatedAt ?? "") > ($1.updatedAt ?? "") }
-        let unassigned = pending.filter { work.items(of: $0).isEmpty && ($0.isResult || !isHandled($0)) }
+        let ids = Set(visible.map(\.id))
+        let unassigned = pending.filter { event in
+            (event.isResult || !isHandled(event)) && !work.items(of: event).contains { ids.contains($0.id) }
+        }
         loose = unassigned.filter { !$0.isResult } + unassigned.filter(\.isResult)
 
         let shortlist = TaskBrief.Shortlist(work: work, now: now, isHandled: isHandled)
@@ -331,7 +345,7 @@ struct WorkRow: View {
 }
 
 /// One task of the list. The line is only a name and its progress; opening it shows what is asked,
-/// the conversations behind it and the way to correct them.
+/// the steps and the conversations behind them.
 private struct WorkCard: View {
     @Environment(\.panelTheme) private var theme
     let line: TaskBrief.Line
@@ -345,18 +359,14 @@ private struct WorkCard: View {
     let showsCalls: Bool
     let onToggle: () -> Void
     let onOpen: (WorkLink) -> Void
-    let onLocate: (WorkLink) -> Void
+    let onLocate: (WorkLink, String?) -> Void
     let source: (WorkEvent) -> (() -> Void)?
     let onFinish: (WorkEvent) -> Void
-    let onLink: (WorkLink) -> Void
-    let onUnlink: (String) -> Void
+    let group: GoalGroup?
+    let goalLinks: WorkGoals
+    let returnStep: String?
 
     @State private var isHovered = false
-    @State private var isLinking = false
-    @State private var isSorting = false
-    /// The link that was just taken away, until the card is closed.
-    @State private var unlinked: WorkLink?
-    @State private var query = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -369,7 +379,7 @@ private struct WorkCard: View {
                 .accessibilityValue(isOpen ? "已展开" : "已折叠")
             if isOpen || (showsCalls && !pending.isEmpty) {
                 VStack(alignment: .leading, spacing: 8) {
-                    if isOpen && !facts.isEmpty { PanelText(facts, limit: 3).foregroundStyle(theme.colors.muted) }
+                    if isOpen && group == nil && !facts.isEmpty { PanelText(facts, limit: 3).foregroundStyle(theme.colors.muted) }
                     ForEach(pending) { call($0) }
                     if isOpen { details }
                 }
@@ -413,110 +423,58 @@ private struct WorkCard: View {
 
     @ViewBuilder
     private var details: some View {
-        ForEach(conversations) { conversation in
-            let task = tasks.first { WorkLink.canonical($0.id) == WorkLink.canonical(conversation.id) }
-            let known = library.conversations.first { $0.id == conversation.id }
-            HStack(spacing: 8) {
-                Button { onOpen(conversation) } label: {
-                    HStack(spacing: 8) {
-                        PanelText(SourceStyle.label(conversation.source, id: conversation.id), limit: 1)
-                            .frame(width: 83, alignment: .leading)
-                            .foregroundStyle(theme.colors.muted).fixedSize()
-                        PanelText(conversation.name(task, else: known?.title), limit: 1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        if let status = Self.status(task) { PanelText(status).foregroundStyle(theme.colors.muted).fixedSize() }
-                        if (task?.destination ?? known?.destination ?? conversation.destination) != nil {
-                            PanelIcon(.open).foregroundStyle(theme.colors.muted)
-                        }
-                    }
-                    .foregroundStyle(theme.colors.ink)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(DeskLinkStyle())
-                .disabled((task?.destination ?? known?.destination ?? conversation.destination) == nil)
-                if isSorting {
-                    Button {
-                        onUnlink(conversation.id)
-                        unlinked = conversation
-                    } label: {
-                        PanelText("取消关联").padding(.horizontal, 8).frame(height: 24)
-                    }
-                    .buttonStyle(PanelButtonStyle())
-                    .fixedSize()
-                } else {
-                    Button {
-                        onLocate(WorkLink(id: conversation.id, source: conversation.source,
-                                          title: conversation.name(task, else: known?.title), url: conversation.url))
-                    } label: {
-                        DeskSymbol(kind: .conversation, selected: false).frame(width: 26, height: 24).contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("在面板里看")
-                    .accessibilityLabel("在面板里看这条对话")
-                }
+        if let group {
+            GoalDetails(group: group, returnStep: returnStep) { id, stepID in
+                guard let link = conversation(id) else { return nil }
+                return AnyView(conversationRow(link, stepID: stepID))
             }
-            .frame(minHeight: 24)
+            .font(.system(size: 13))
+            .foregroundStyle(theme.colors.ink)
+            let assigned = Set(group.steps.flatMap(\.conversationIDs).compactMap { conversation($0) }.map { WorkLink.canonical($0.id) })
+            ForEach(conversations.filter { !assigned.contains(WorkLink.canonical($0.id)) }) { conversationRow($0) }
+        } else {
+            ForEach(conversations) { conversationRow($0) }
         }
-        if let unlinked {
-            HStack(spacing: 8) {
-                PanelText("已取消关联 " + unlinked.name(tasks.first { WorkLink.canonical($0.id) == WorkLink.canonical(unlinked.id) }), limit: 1)
-                    .foregroundStyle(theme.colors.muted)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    onLink(unlinked)
-                    self.unlinked = nil
-                } label: {
-                    PanelText("撤销").padding(.horizontal, 10).frame(height: 24)
-                }
-                .buttonStyle(PanelButtonStyle())
-                .fixedSize()
-            }
-        }
-        if isLinking {
-            TextField("", text: $query, prompt: Text("搜对话").foregroundColor(theme.colors.muted))
-                .font(theme.font(bold: false, scale: 1))
-                .foregroundColor(theme.colors.ink)
-                .textFieldStyle(.plain)
-                .accessibilityLabel("搜对话")
-                .padding(.horizontal, 10).frame(height: 32)
-                .panelFrame(theme.colors.paper)
-            ForEach(candidates) { conversation in
-                Button {
-                    onLink(conversation)
-                    isLinking = false
-                    query = ""
-                } label: {
-                    HStack(spacing: 8) {
-                        PanelText(SourceStyle.label(conversation.source, id: conversation.id))
-                            .foregroundStyle(theme.colors.muted).fixedSize()
-                        PanelText(conversation.title, limit: 1).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .foregroundStyle(theme.colors.ink)
-                    .frame(minHeight: 24)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        HStack(spacing: 8) {
-            Button { isLinking.toggle() } label: {
-                PanelText(isLinking ? "取消" : "关联对话").padding(.horizontal, 10).frame(height: 26)
-            }
-            if !conversations.isEmpty {
-                Button { isSorting.toggle() } label: {
-                    PanelText(isSorting ? "完成" : "整理").padding(.horizontal, 10).frame(height: 26)
-                }
-            }
-        }
-        .buttonStyle(PanelButtonStyle())
-        .onChange(of: conversations.isEmpty) { if $0 { isSorting = false } }
     }
 
-    /// Running and recent conversations first, then everything the library knows.
-    private var candidates: [WorkLink] {
-        let live = tasks.map { WorkLink(id: $0.id, source: $0.source, title: $0.displayTitle, url: $0.url) }
-        let stored = library.conversations.map { WorkLink(id: $0.id, source: $0.source, title: $0.title, url: $0.url) }
-        return WorkLink.suggestions(live: live, stored: stored, excluding: conversations, query: query)
+    private func conversation(_ id: String) -> WorkLink? {
+        let key = WorkLink.canonical(goalLinks.link(id)?.id ?? id)
+        return conversations.first { WorkLink.canonical($0.id) == key }
+    }
+
+    @ViewBuilder
+    private func conversationRow(_ conversation: WorkLink, stepID: String? = nil) -> some View {
+        let task = tasks.first { WorkLink.canonical($0.id) == WorkLink.canonical(conversation.id) }
+        let known = library.conversations.first { $0.id == conversation.id }
+        HStack(spacing: 8) {
+            Button { onOpen(conversation) } label: {
+                HStack(spacing: 8) {
+                    PanelText(SourceStyle.label(conversation.source, id: conversation.id), limit: 1)
+                        .frame(width: 83, alignment: .leading)
+                        .foregroundStyle(theme.colors.muted).fixedSize()
+                    PanelText(conversation.name(task, else: known?.title), limit: 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if let status = Self.status(task) { PanelText(status).foregroundStyle(theme.colors.muted).fixedSize() }
+                    if (task?.destination ?? known?.destination ?? conversation.destination) != nil {
+                        PanelIcon(.open).foregroundStyle(theme.colors.muted)
+                    }
+                }
+                .foregroundStyle(theme.colors.ink)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(DeskLinkStyle())
+            .disabled((task?.destination ?? known?.destination ?? conversation.destination) == nil)
+            Button {
+                onLocate(WorkLink(id: conversation.id, source: conversation.source,
+                                  title: conversation.name(task, else: known?.title), url: conversation.url), stepID)
+            } label: {
+                DeskSymbol(kind: .conversation, selected: false).frame(width: 26, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("在面板里看")
+            .accessibilityLabel("在面板里看这条对话")
+        }
+        .frame(minHeight: 24)
     }
 
     private static func status(_ task: AgentTask?) -> String? {
