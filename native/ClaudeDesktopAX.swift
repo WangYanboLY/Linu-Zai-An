@@ -35,23 +35,20 @@ enum ClaudeDesktopAX {
         "settings", "starred", "view all", "see all"
     ]
 
-    /// Inspects only the selected Claude window and its left sidebar. This
+    /// Inspects ordinary sidebars from every available Claude instance. This
     /// never requests Accessibility permission, changes focus, or clicks UI.
     static func scan() -> ClaudeDesktopScan {
         guard AXIsProcessTrusted() else {
             return .unavailable(reason: "accessibility_permission_denied")
         }
-        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-            .first(where: { !$0.isTerminated }) else {
-            return .unavailable(reason: "app_not_running")
-        }
+        let apps = instances()
+        guard !apps.isEmpty else { return .unavailable(reason: "app_not_running") }
         var records: [ClaudeDesktopConversation] = []
-        let application = AXUIElementCreateApplication(app.processIdentifier)
-        let windows = candidateWindows(of: application)
+        let windows = apps.flatMap(windowsForApp)
         guard !windows.isEmpty else { return .unavailable(reason: "window_unavailable") }
         var foundSidebar = false
         var foundOrdinaryChat = false
-        for window in windows.prefix(8) {
+        for window in windows {
             guard let windowFrame = frame(of: window) else { continue }
             var discoveryBudget = 240
             guard let sidebar = findSidebar(in: window, windowFrame: windowFrame,
@@ -71,14 +68,16 @@ enum ClaudeDesktopAX {
                                  selectedURL: selected?.url, depth: 0, budget: &scanBudget,
                                  into: &records)
             if let selected, let uuid = chatUUID(selected.url) {
-                let matching = (start..<records.count).filter { records[$0].title == selected.title }
+                let matching = (start..<records.count).filter { records[$0].key == uuid }
                 if matching.count == 1, let index = matching.first {
                     let old = records[index]
                     records[index] = ClaudeDesktopConversation(
                         key: uuid, title: old.title, family: old.family,
                         status: old.status, url: "claude://claude.ai/chat/\(uuid)"
                     )
-                } else if matching.isEmpty {
+                } else if matching.isEmpty && !(start..<records.count).contains(where: {
+                    records[$0].title == selected.title
+                }) {
                     records.append(ClaudeDesktopConversation(
                         key: uuid, title: selected.title, family: defaultFamily,
                         status: "unknown", url: "claude://claude.ai/chat/\(uuid)"
@@ -89,18 +88,40 @@ enum ClaudeDesktopAX {
         guard foundOrdinaryChat else {
             return .unavailable(reason: foundSidebar ? "ordinary_chat_not_visible" : "sidebar_unavailable")
         }
-        var seen: Set<String> = []
-        return .observed(records.filter { chat in
-            return seen.insert(chat.key).inserted
-        })
+        return .observed(strongest(records, key: \.key, status: \.status))
+    }
+
+    /// An inactive window can contain a link to the live chat in another window.
+    static func strongest<T>(_ rows: [T], key: (T) -> String, status: (T) -> String?) -> [T] {
+        let ranks = ["waiting": 3, "working": 2, "idle": 1]
+        var positions: [String: Int] = [:], result: [T] = []
+        for row in rows {
+            if let index = positions[key(row)] {
+                if ranks[status(row) ?? "", default: 0] > ranks[status(result[index]) ?? "", default: 0] {
+                    result[index] = row
+                }
+            } else {
+                positions[key(row)] = result.count
+                result.append(row)
+            }
+        }
+        return result
+    }
+
+    private static func instances() -> [NSRunningApplication] {
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { !$0.isTerminated && !$0.isHidden }
+            .sorted { $0.processIdentifier < $1.processIdentifier }
+    }
+
+    private static func windowsForApp(_ app: NSRunningApplication) -> [AXUIElement] {
+        Array(candidateWindows(of: AXUIElementCreateApplication(app.processIdentifier)).prefix(8))
     }
 
     /// Claude's windows, for readers of other pages. Empty without permission; never brings one forward.
     static func windows() -> [AXUIElement] {
-        guard AXIsProcessTrusted(),
-              let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
-                .first(where: { !$0.isTerminated }) else { return [] }
-        return Array(candidateWindows(of: AXUIElementCreateApplication(app.processIdentifier)).prefix(8))
+        guard AXIsProcessTrusted() else { return [] }
+        return instances().flatMap(windowsForApp)
     }
 
     private static func candidateWindows(of application: AXUIElement) -> [AXUIElement] {

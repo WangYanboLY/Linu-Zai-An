@@ -109,7 +109,9 @@ class CollectedLaneTests(unittest.TestCase):
             asked, answered = current - 10 * 60_000, current - 5 * 60_000
             summary = {"postTurnSummaryFor": "last", "lastAssistantUuid": "last"}
             rows = {
-                "unseen": {},
+                "unseen": {"lastAssistantUuid": "answer"},
+                "no-final": {},
+                "no-focus": {"lastAssistantUuid": "answer", "lastFocusedAt": None},
                 "seen": {"lastFocusedAt": current},
                 "replied": {"latestUserFrameAt": current},
                 "needs": {"lastFocusedAt": current, "postTurnSummary": {"needs_action": "选一个\n方案"}, **summary},
@@ -152,6 +154,10 @@ class CollectedLaneTests(unittest.TestCase):
             current = now_ms()
             record = {"sessionId": "local_1", "cliSessionId": "one", "title": "One", "lastActivityAt": current - 1000}
             note.write_text(json.dumps(record))
+            self.assertEqual(collect_claude(root / "claude", root, current), [])
+            record.update(lastTurnEdgeAt=current - 1000, lastAssistantUuid="final", lastFocusedAt=current - 2000)
+            note.write_text(json.dumps(record))
+            os.utime(note, ns=(2, 2))
             self.assertEqual(len(collect_claude(root / "claude", root, current)), 1)
             note.write_text(json.dumps({**record, "lastFocusedAt": current}))
             os.utime(note, ns=(1, 1))

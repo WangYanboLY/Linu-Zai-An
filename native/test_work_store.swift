@@ -165,6 +165,45 @@ struct WorkStoreTests {
             precondition(last.count(.running) == running && last.count(.answers) == delivered && last.count(.attention) == waiting, "其他计数不应变化")
             precondition(!reopened.isRead(tasks[0]) && !reopened.isRead(tasks[3]), "运行中和真提问不应标成已读")
 
+            let wire = """
+            {"id":"codex:still-running","source":"Codex","family_id":"f","family":"f","title":"same",
+             "status":"working","lane":"running","updated_at":"\(time(9))",
+             "pending_answer":{"revision":"1:11","at":"\(time(2))","evidence":"unread"}}
+            """
+            let decoder = JSONDecoder()
+            decoder.keyDecodingStrategy = .convertFromSnakeCase
+            var live = try! decoder.decode(AgentTask.self, from: Data(wire.utf8))
+            var paused = task("claude-code-2:s", source: "Claude", status: "waiting", lane: .attention)
+            paused.pendingAnswer = PendingAnswer(revision: "r", at: time(1), evidence: "unfocused")
+            let primary = task("claude-code:s", source: "Claude", status: "idle", lane: .answers)
+            let current = [live, paused, primary]
+            let before = overview(current, reopened)
+            precondition(before.recentAnswers.map(\.id) == current.map(\.id))
+            precondition(before.recentAnswers.map(\.revision) == ["1:11", "r", time(0)])
+            precondition(before.recentAnswers[1].destination == nil && before.recentAnswers[1].answerEvidence == "unfocused")
+            precondition(before.badgeCount(.answers) == 3 && before.count(.answers) == delivered)
+            precondition(before.items(.running).map(\.id) == [live.id] && before.items(.attention).map(\.id) == [paused.id])
+            reopened.markRead(Array(before.recentAnswers.prefix(2)))
+            let restored = AnswerInbox(defaults: defaults)
+            let after = overview(current, restored)
+            precondition(after.recentAnswers.map(\.id) == [primary.id] && after.badgeCount(.answers) == 1)
+            precondition(after.count(.attention) == before.count(.attention) && after.count(.running) == 1)
+            live.pendingAnswer = PendingAnswer(revision: "2:13", at: time(10), evidence: "unread")
+            precondition(overview([live], restored).recentAnswers.map(\.revision) == ["2:13"])
+            let uuid = UUID().uuidString.lowercased()
+            let urlID = "web:claude:" + uuid
+            let web = task(urlID, source: "Claude", status: "idle", lane: .answers)
+            let ax = task("claude-desktop:" + uuid, source: "Claude", status: "working", lane: .running)
+            let merged = TaskStore.combined([web], [ax])
+            precondition(merged.count == 1 && merged[0].id == urlID && merged[0].lane == .running)
+            precondition(merged[0].recentAnswer?.revision == web.revision)
+            let twin = task("claude-desktop:other", source: "Claude", status: "working", lane: .running)
+            precondition(TaskStore.combined([web], [twin]).count == 2)
+            let states = ClaudeDesktopAX.strongest([("a", "unknown"), ("b", "working"), ("a", "waiting")],
+                                                   key: { $0.0 }, status: { $0.1 })
+            precondition(states.map { $0.1 } == ["waiting", "working"])
+            print("Live lanes: current + previous, marks, reload, new revision, profiles and desktop/web OK")
+
             // 真提问与已读回答同 id、同版本，也不能被读态盖掉
             let question = task(tasks[1].id, status: tasks[1].status, lane: .attention, needsYou: true)
             precondition(question.revision == tasks[1].revision && reopened.isRead(tasks[1]) && !reopened.isRead(question), "真提问不应被旧读态盖掉")

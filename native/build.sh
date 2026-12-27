@@ -39,8 +39,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleURLSchemes</key><array><string>agentpet</string></array>
     <key>CFBundleTypeRole</key><string>Viewer</string>
   </dict></array>
-  <key>CFBundleShortVersionString</key><string>0.10.31</string>
-  <key>CFBundleVersion</key><string>58</string>
+  <key>CFBundleShortVersionString</key><string>0.10.32</string>
+  <key>CFBundleVersion</key><string>59</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -112,6 +112,7 @@ cp -X "$COLLECTOR_SOURCE" "$CONTENTS/Resources/collector.py"
 cp -X "$SCRIPT_DIR/../collector/topic_context.py" "$CONTENTS/Resources/topic_context.py"
 cp -X "$SCRIPT_DIR/../collector/topic_labels.py" "$CONTENTS/Resources/topic_labels.py"
 cp -X "$SCRIPT_DIR/../collector/triage.py" "$CONTENTS/Resources/triage.py"
+cp -X "$SCRIPT_DIR/../collector/live_evidence.py" "$CONTENTS/Resources/live_evidence.py"
 cp -X "$SCRIPT_DIR/../collector/work_items.py" "$CONTENTS/Resources/work_items.py"
 ditto --norsrc --noextattr "$SCRIPT_DIR/../skins" "$CONTENTS/Resources/skins"
 rm "$CONTENTS/Resources/skins/cut_sheets.py"

@@ -174,6 +174,7 @@ class CollectorTests(unittest.TestCase):
             self.assertEqual(by_id["claude-code:live"]["status"], "idle")
             self.assertIn("这一轮已结束", by_id["claude-code:live"]["detail"])
             self.assertEqual(by_id["claude-code:live"]["answer_revision"], str(timestamp))
+            self.assertNotIn("lane", by_id["claude-code:live"])
             self.assertEqual(by_id["claude-code:desktop"]["source"], "Claude")
             self.assertEqual(by_id["claude-code:desktop"]["status"], "working")
             self.assertNotIn("answer_revision", by_id["claude-code:desktop"])

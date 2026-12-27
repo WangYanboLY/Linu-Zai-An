@@ -22,6 +22,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+import live_evidence
 import triage
 from topic_context import topic_contexts
 from topic_labels import TopicLabels
@@ -36,9 +37,7 @@ POLL_SECONDS = 3
 LIBRARY_POLLS = 10
 WEB_LIVE_SECONDS = 35
 WEB_DROP_SECONDS = 180
-CODEX_WORKING_SECONDS = 6 * 60 * 60
 CODEX_RECENT_SECONDS = 24 * 60 * 60
-CLAUDE_FRESH_SECONDS = 6 * 60 * 60
 STATUSES = {"working", "waiting", "done", "failed", "idle", "unknown"}
 WEB_HOSTS = {"chatgpt.com": "ChatGPT", "chat.openai.com": "ChatGPT", "claude.ai": "Claude"}
 TASK_PROGRESS_CACHE = {}
@@ -72,12 +71,15 @@ def safe_json(path):
 
 
 def pid_alive(pid):
-    if os.name == "nt":
-        return windows.pid_alive(pid)
     try:
-        os.kill(int(pid), 0)
+        pid = int(pid)
+        if pid <= 1:
+            return False
+        if os.name == "nt":
+            return windows.pid_alive(pid)
+        os.kill(pid, 0)
         return True
-    except (OSError, TypeError, ValueError):
+    except (OSError, TypeError, ValueError, OverflowError):
         return False
 
 
@@ -159,18 +161,24 @@ def scheduled_codex_task_ids(codex_home):
     return result
 
 
-def codex_threads(codex_home, since=0):
+def codex_threads(codex_home, since=0, *, include_unread=False):
     """Unarchived threads that no other agent runs, most recently touched first."""
     state = codex_home / "state_5.sqlite"
     children = {edge["child_thread_id"]
                 for edge in read_sqlite(state, "SELECT child_thread_id FROM thread_spawn_edges")}
+    extra = ""
+    if include_unread:
+        fields = {c["name"] for c in read_sqlite(state, "PRAGMA table_info(thread_read_receipts)")}
+        if {"thread_id", "first_unread_turn", "last_published_turn"} <= fields:
+            extra = """ OR id IN (SELECT thread_id FROM thread_read_receipts
+                        WHERE first_unread_turn IS NOT NULL AND last_published_turn IS NOT NULL)"""
     rows = read_columns(
         state, "threads",
         ("id", "cwd", "title", "name", "agent_path", "source", "thread_source", "updated_at", "updated_at_ms",
          "attached_thread_parent_id",
          "rollout_path"),
-        """WHERE archived = 0 AND COALESCE(updated_at_ms, updated_at * 1000) >= ?
-           ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC""",
+        """WHERE archived = 0 AND (COALESCE(updated_at_ms, updated_at * 1000) >= ? {})
+           ORDER BY COALESCE(updated_at_ms, updated_at * 1000) DESC""".format(extra),
         (since,),
     )
     # Automatic reviews are subagents without a recorded parent.
@@ -232,9 +240,58 @@ def drop_subagent_reply_lane(history, thread, turn, task):
         task.pop("reason", None)
 
 
+def current_activity(history, turn, now):
+    """Only this turn's item timestamps count. Do not read the item payload."""
+    rows = read_sqlite(history, """
+        SELECT max(CASE WHEN created_at_ms <= ? THEN created_at_ms END) AS created,
+               max(CASE WHEN started_at_ms <= ? THEN started_at_ms END) AS started,
+               max(CASE WHEN completed_at_ms <= ? THEN completed_at_ms END) AS ended
+          FROM thread_items WHERE thread_id = ? AND turn_id = ?""",
+        (now, now, now, turn["thread_id"], turn["turn_id"]))
+    return max((v for row in rows for v in row.values() if type(v) is int), default=None)
+
+
+def unread_turn(history, thread, receipt, now):
+    """Resolve both native bounds in this conversation, including unpublished follow-ups."""
+    first, last = receipt.get("first_unread_turn"), receipt.get("last_published_turn")
+    if not first or not last:
+        return None
+    # Look up the two item pointers within the same turn. A missing pointer or
+    # item is not a confirmed answer, but a newer question still supersedes it.
+    rows = read_sqlite(history, """
+        SELECT t.turn_id, t.rollout_ordinal, t.status, t.completed_at, t.root_turn_id,
+               EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=t.thread_id
+                       AND i.turn_id=t.turn_id AND i.item_type='userMessage') AS personal,
+               EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=t.thread_id
+                       AND i.turn_id=t.turn_id AND i.item_id=t.first_user_item_id
+                       AND i.item_type='userMessage') AS owner,
+               EXISTS (SELECT 1 FROM thread_items i WHERE i.thread_id=t.thread_id
+                       AND i.turn_id=t.turn_id AND i.item_id=t.final_agent_item_id
+                       AND i.item_type='agentMessage') AS final
+        FROM thread_turns t WHERE t.thread_id=? AND t.rollout_ordinal >=
+          (SELECT min(rollout_ordinal) FROM thread_turns WHERE thread_id=? AND turn_id=?)""",
+        (thread["id"], thread["id"], first))
+    turns = [dict(key=r["turn_id"], seq=r["rollout_ordinal"],
+                  done=1000 * r["completed_at"] if r["status"] == "completed"
+                  and type(r["completed_at"]) is int else None,
+                  final=bool(r["final"] and r["owner"]), user=bool(r["personal"]),
+                  root=bool(r["turn_id"] and r["turn_id"] == r["root_turn_id"])) for r in rows]
+    return live_evidence.codex_unread(now, thread.get("thread_source") or "user", turns, first, last,
+                                     confirmed=True)
+
+
+def attach_answer(task, revision, at, evidence, reason):
+    """Keep one observation per conversation. A simultaneous answer is an inbox projection."""
+    if task.get("lane") == "running" or task.get("needs_you"):
+        task["pending_answer"] = {"revision": revision, "at": iso_from_ms(at), "evidence": evidence}
+    else:
+        task.update(lane="answers", reason=reason, answer_revision=revision,
+                    updated_at=iso_from_ms(at), answer_evidence=evidence)
+
+
 def collect_codex(codex_home, timestamp):
     """Threads that are running or need the user, then a few recent others."""
-    threads = codex_threads(codex_home, timestamp - triage.REQUEST_LIFETIME)
+    threads = codex_threads(codex_home, timestamp - triage.REQUEST_LIFETIME, include_unread=True)
     if not threads:
         return []
     history = codex_home / "thread_history_1.sqlite"
@@ -251,7 +308,10 @@ def collect_codex(codex_home, timestamp):
         codex_home / "state_5.sqlite", "thread_read_receipts",
         ("thread_id", "first_unread_turn", "last_published_turn"), chosen, identifiers)}
     scheduled = scheduled_codex_task_ids(codex_home)
-
+    # Only the legacy schema predating turn lineage gets the legacy heuristic.
+    # An absent receipt in a current database is not a reason to guess.
+    columns = {row["name"] for row in read_sqlite(history, "PRAGMA table_info(thread_turns)")}
+    modern = "root_turn_id" in columns or not columns
     placed, recent = [], []
     for thread in threads:
         turn = latest_turn.get(thread["id"])
@@ -259,11 +319,20 @@ def collect_codex(codex_home, timestamp):
             continue
         updated_ms = thread["updated_ms"]
         status, detail = CODEX_STATUSES.get(turn["status"], ("unknown", "这一轮状态未识别"))
-        # Historical crashes can leave inProgress forever. Require both a
-        # recent turn start and a recently touched thread record.
-        if status == "working" and (timestamp - min(int(turn["started_at"] or 0) * 1000, updated_ms) >
-                                    CODEX_WORKING_SECONDS * 1000):
+        automatic = "codex:" + thread["id"] in scheduled
+        # Scheduled targets can also receive personal questions. Only an actual
+        # user item in a root turn inside a native receipt can qualify here.
+        answer = unread_turn(history, thread, receipts.get(thread["id"], {}), timestamp) if modern else None
+        if timestamp - updated_ms > triage.REQUEST_LIFETIME and not answer:
             continue
+        if status == "working":
+            start = turn["started_at"] * 1000 if type(turn["started_at"]) is int else None
+            if not live_evidence.codex_running(timestamp, start, updated_ms, None):
+                event = current_activity(history, turn, timestamp)
+                if not live_evidence.codex_running(timestamp, start, updated_ms, event):
+                    if not answer:
+                        continue
+                    status, detail = "unknown", "本轮活动未确认"
         family_id, family = project_family(thread["cwd"], "Codex")
         task = {
             "id": "codex:" + thread["id"],
@@ -283,12 +352,19 @@ def collect_codex(codex_home, timestamp):
             task["lane"] = "running"
         elif turn["status"] in ("completed", "failed"):
             signals = triage.codex_signals(thread, turn, receipts.get(thread["id"]))
-            signals["automatic"] |= task["id"] in scheduled
-            if not signals["automatic"]:
+            signals["automatic"] |= automatic
+            if not signals["automatic"] and timestamp - updated_ms <= triage.REQUEST_LIFETIME:
                 signals.update(codex_request(history, turn))
             place(task, triage.judge(signals, timestamp), signals["answered_at"], signals)
+        drop_subagent_reply_lane(history, thread, turn, task)
+        if modern:
+            if task.get("lane") in ("answers", "attention") and not task.get("needs_you"):
+                task.pop("lane")
+                task.pop("reason", None)
+            if answer:
+                revision = "{}:{}".format(answer["seq"], answer["done"] // 1000)
+                attach_answer(task, revision, answer["done"], "unread", "未读回答")
         if "lane" in task:
-            drop_subagent_reply_lane(history, thread, turn, task)
             placed.append(task)
         elif timestamp - updated_ms <= CODEX_RECENT_SECONDS * 1000:
             recent.append(task)
@@ -313,36 +389,57 @@ def codex_work_threads(codex_home, timestamp):
     } for thread in threads]
 
 
-def desktop_sessions(desktop_home):
+def desktop_sessions(desktop_home, *, secondary=False):
     """What the Claude desktop app notes about its Code sessions, by session ID.
 
     The records are large and mostly idle, so each is read again only after it changes.
     """
     result, current = {}, {}
+    cache = DESKTOP_SESSIONS.get((desktop_home, secondary), {})
+    root = desktop_home.resolve()
     for path in (desktop_home / "claude-code-sessions").glob("*/*/local_*.json"):
         try:
+            if path.is_symlink() or not path.resolve().is_relative_to(root):
+                continue
             stamp = path.stat().st_mtime_ns
-        except OSError:
+        except (OSError, RuntimeError):
             continue
-        cached = DESKTOP_SESSIONS.get(path)
+        cached = cache.get(path)
         if cached is None or cached[0] != stamp:
             record = safe_json(path)
-            cached = (stamp, desktop_session(record) if isinstance(record, dict) else None)
+            cached = (stamp, desktop_session(record, secondary=secondary) if isinstance(record, dict) else None)
         current[path] = cached
         session = cached[1]
         if session and session["updated_ms"] >= result.get(session["id"], session)["updated_ms"]:
             result[session["id"]] = session
-    DESKTOP_SESSIONS.clear()
-    DESKTOP_SESSIONS.update(current)
+    DESKTOP_SESSIONS[desktop_home, secondary] = current
     return result
 
 
-def desktop_session(record):
+def desktop_session(record, *, secondary=False):
     session_id, local_id, updated = (record.get(key) for key in ("cliSessionId", "sessionId", "lastActivityAt"))
     if not isinstance(session_id, str) or not session_id:
         return None
     linked = isinstance(local_id, str) and re.fullmatch(
         r"local_[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", local_id)
+    # The extra profile supplies metadata only. Never import summaries, history or prompts.
+    if secondary:
+        record = {k: record[k] for k in (
+            "title", "isArchived", "lastTurnEdgeAt", "lastAssistantUuid", "latestUserFrameAt",
+            "lastFocusedAt", "remoteControlSpawn", "cronMade", "spawnedFrom", "scheduledTaskId",
+            "scheduledRunContinued", "lastTurnCutShort", "errorAt") if k in record}
+    record = dict(record)
+    for field in ("lastTurnEdgeAt", "latestUserFrameAt", "lastFocusedAt", "lastActivityAt"):
+        if type(record.get(field)) is not int:
+            record[field] = None
+    if not isinstance(record.get("spawnedFrom"), dict):
+        record.pop("spawnedFrom", None)
+    signals = triage.claude_signals(record)
+    final = record.get("lastAssistantUuid")
+    evidence = dict(end=record.get("lastTurnEdgeAt"), focused=record.get("lastFocusedAt"),
+                    asked=record.get("latestUserFrameAt"), archived=bool(record.get("isArchived")),
+                    automatic=signals["automatic"], final=bool(isinstance(final, str) and final.strip()
+                    and not record.get("lastTurnCutShort") and not record.get("errorAt") and not signals["failed"]))
     return {
         "id": session_id,
         "local_id": local_id if linked else None,
@@ -351,7 +448,7 @@ def desktop_session(record):
         "archived": bool(record.get("isArchived")),
         "updated_ms": int(updated) if isinstance(updated, (int, float)) else 0,
         "revision": "{}:{}".format(record.get("lastAssistantUuid") or updated, record.get("errorAt") or ""),
-        "signals": triage.claude_signals(record),
+        "signals": signals, "evidence": evidence,
     }
 
 
@@ -507,27 +604,50 @@ def claude_terminal_answer(transcript, timestamp):
     return None
 
 
-def collect_claude(claude_home, desktop_home, timestamp, prior_revisions=None):
-    desktop = {key: session for key, session in desktop_sessions(desktop_home).items() if not session["archived"]}
-    tasks = live_claude_sessions(claude_home, desktop, timestamp, prior_revisions or {})
+def collect_claude(claude_home, desktop_home, timestamp, prior_revisions=None, *, secondary=False):
+    records = desktop_sessions(desktop_home, secondary=secondary)
+    desktop = {key: session for key, session in records.items() if not session["archived"]}
+    tasks = live_claude_sessions(claude_home, desktop, timestamp, prior_revisions or {}, secondary=secondary)
     for session_id, session in desktop.items():
         task = tasks.get("claude-code:" + session_id)
-        if task and task["status"] in ("working", "waiting"):
-            continue
         signals = session["signals"]
+        _, evidence = live_evidence.claude_evidence(timestamp, session["evidence"])
         judged = triage.judge(signals, timestamp)
+        actionable = judged and (triage.certain(signals) or signals["unfinished"])
+        if task and task.get("_mismatch"):
+            continue
+        # Desktop may explicitly request a decision on a session opened
+        # from the CLI. Only that request survives, not an inferred receipt.
+        if task and task["source"] == "Claude Code" and not actionable:
+            continue
+        if not actionable and evidence not in ("unread", "unfocused"):
+            continue
+        if task and task["status"] in ("working", "waiting"):
+            if evidence in ("unread", "unfocused") and not actionable:
+                attach_answer(task, session["revision"], session["evidence"]["end"], evidence, None)
+            continue
         if not task:
-            if not judged:
-                continue
             task = claude_task(session_id, "Claude", session["cwd"], session["title"])
             task.update(status="idle", detail="这一轮已结束 · Claude 桌面 Code")
-            if session["local_id"]:
+            if session["local_id"] and not secondary:
                 task["url"] = code_link(session["local_id"])
             tasks[task["id"]] = task
         if signals["failed"]:
             task["status"] = "failed"
         task["answer_revision"] = session["revision"]
-        place(task, judged, signals["answered_at"], signals)
+        if actionable:
+            place(task, judged, signals["answered_at"], signals)
+            if signals["unfinished"] and not triage.certain(signals):
+                task["interrupted"] = True
+        else:
+            attach_answer(task, session["revision"], session["evidence"]["end"], evidence,
+                          judged[1] if judged else "未读回答")
+    for task in tasks.values():
+        task.pop("_mismatch", None)
+        if secondary:
+            task["id"] = task["id"].replace("claude-code:", "claude-code-2:", 1)
+            task.update(family_id=task["id"], family="Claude Code Ⅱ")
+            task.pop("url", None)
     return list(tasks.values())
 
 
@@ -538,10 +658,16 @@ def claude_task(session_id, source, cwd, title):
     return {"id": task_id, "source": source, "family_id": family_id, "family": family, "title": title}
 
 
-def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions):
+def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions, *, secondary=False):
     """Sessions whose process is still open, by task ID."""
     tasks = {}
+    root = claude_home.resolve()
     for path in (claude_home / "sessions").glob("*.json"):
+        try:
+            if path.is_symlink() or not path.resolve().is_relative_to(root):
+                continue
+        except (OSError, RuntimeError):
+            continue
         data = safe_json(path)
         if not isinstance(data, dict) or not pid_alive(data.get("pid")):
             continue
@@ -551,35 +677,36 @@ def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions):
         try:
             status_updated_ms = int(data.get("statusUpdatedAt") or 0)
             updated_ms = int(data.get("statusUpdatedAt") or data.get("updatedAt") or 0)
-            prompted_ms = int(data.get("promptedAt") or 0)
         except (TypeError, ValueError):
             continue
-        if updated_ms <= 0:
+        if updated_ms <= 0 or updated_ms > timestamp:
             continue
         age = timestamp - updated_ms
         raw_status = data.get("status")
         # A session that asked for something stays blocked until it gets an answer.
         if age > (triage.REQUEST_LIFETIME if raw_status == "waiting" else 24 * 60 * 60 * 1000):
             continue
-        if raw_status == "waiting":
-            status, detail = "waiting", "在等你"
-        elif raw_status == "busy" and age <= CLAUDE_FRESH_SECONDS * 1000:
-            status, detail = "working", "正在执行"
-        elif raw_status == "idle" and age <= CLAUDE_FRESH_SECONDS * 1000:
-            status, detail = "idle", "这一轮已结束"
-        else:
-            status, detail = "unknown", "会话仍打开，状态较旧"
         entrypoint = data.get("entrypoint")
         source, place_name = (("Claude", "Claude 桌面 Code") if entrypoint == "claude-desktop"
                               else ("Claude Code", "CLI"))
         session = desktop.get(session_id) or {}
+        mismatch = bool(session and entrypoint == "claude-desktop" and data.get("hostSessionId")
+                        and session.get("local_id") != data["hostSessionId"])
+        if mismatch or entrypoint != "claude-desktop":
+            session = {}
+        state = dict(session.get("evidence", {}), alive=True, status=raw_status, changed=status_updated_ms)
+        status, _ = live_evidence.claude_evidence(timestamp, state)
+        detail = {"waiting": "在等你", "working": "正在执行", "idle": "这一轮已结束",
+                  "unknown": "会话仍打开，状态未确认"}[status]
         task = claude_task(session_id, source, data.get("cwd"), session.get("title") or data.get("name"))
+        if mismatch:
+            task["_mismatch"] = True
         task.update(status=status, updated_at=iso_from_ms(updated_ms), detail=detail + " · " + place_name)
         tasks[task["id"]] = task
         if (entrypoint == "claude-desktop" and session.get("local_id") and
                 session["local_id"] == data.get("hostSessionId")):
             task["url"] = code_link(session["local_id"])
-        transcript = next((claude_home / "projects").glob("*/{}.jsonl".format(session_id)), None)
+        transcript = None if secondary else next((claude_home / "projects").glob("*/{}.jsonl".format(session_id)), None)
         terminal_ms = claude_terminal_answer(transcript, timestamp) if transcript else None
         # A desktop Code session can leave its JSON status at busy after its
         # top-level transcript records a finished assistant answer. This
@@ -607,11 +734,7 @@ def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions):
         elif status == "waiting":
             signals = {"waiting": triage.waiting(data.get("waitingFor"))}
             place(task, triage.judge(signals, timestamp), signals=signals)
-        elif entrypoint == "cli" and "answer_revision" in task:
-            # A terminal leaves no trace of whether its answer was read.
-            answered_at = terminal_ms or status_updated_ms
-            place(task, triage.judge({"answered_at": answered_at,
-                                      "took": answered_at - prompted_ms if prompted_ms else 0}, timestamp))
+        # CLI completion identifies a revision but is not a read receipt.
     return tasks
 
 
@@ -768,6 +891,11 @@ class Collector:
         self.codex_home = Path(codex_home or os.environ.get("AGENT_PET_CODEX_HOME") or user_home / ".codex")
         self.claude_home = Path(claude_home or os.environ.get("AGENT_PET_CLAUDE_HOME") or user_home / ".claude")
         self.chosen_desktop_home = desktop_home or os.environ.get("AGENT_PET_CLAUDE_DESKTOP_HOME")
+        self.extra_profile = None
+        if (sys.platform == "darwin" and not self.chosen_desktop_home and not home and not codex_home
+                and not claude_home and not any(os.environ.get("AGENT_PET_" + k)
+                                                for k in ("HOME", "CODEX_HOME", "CLAUDE_HOME"))):
+            self.extra_profile = user_home / "Library/Application Support/Claude-Second-Account"
         self.topic_labels = TopicLabels(self.home)
         # Only the Mac app has a page for work items so far.
         self.work_items = None if os.name == "nt" else WorkItems(self.home, dispatch_file)
@@ -851,13 +979,23 @@ class Collector:
                     place(task, triage.judge(signals, timestamp), answered_at, signals)
                 tasks.append(task)
         order = {"working": 0, "waiting": 1, "failed": 2, "unknown": 3, "idle": 4, "done": 5}
+        # Restored old receipts are inbox-only. Never fetch a prompt, infer work
+        # or issue a checkpoint for them.
+        cutoff = iso_from_ms(timestamp - triage.RESULT_LIFETIME)
+        primary = [t for t in tasks if not (t.get("answer_evidence") == "unread" and t["updated_at"] < cutoff)]
+        contexts = topic_contexts(primary, self.codex_home, self.claude_home) if self.topic_labels.available else {}
+        self.topic_labels.attach(primary, contexts)
+        # Keep the additional account out of the primary profile's transcript,
+        # title, search and checkpoint pipelines, even for equal session IDs.
+        if self.extra_profile is not None:
+            extra = self.extra_profile
+            code, desk = extra / "code", extra / "desktop"
+            if extra.is_dir() and not any(p.is_symlink() for p in (extra, code, desk)):
+                tasks.extend(collect_claude(code, desk, timestamp, secondary=True))
         tasks.sort(key=lambda task: (order.get(task["status"], 6), task["family"], task["title"]))
-        # Without a labeler there is no reason to look at any prompt.
-        contexts = topic_contexts(tasks, self.codex_home, self.claude_home) if self.topic_labels.available else {}
-        self.topic_labels.attach(tasks, contexts)
         result = {"generated_at": iso_from_ms(timestamp), "tasks": tasks}
         atomic_json(self.home / "tasks.json", result)
-        self.write_work(timestamp, tasks)
+        self.write_work(timestamp, primary)
         return result
 
     def write_work(self, timestamp, tasks):

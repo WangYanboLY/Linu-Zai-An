@@ -64,7 +64,9 @@ struct Overview {
             return asking.filter { $0.concerns(task.id) }.count < 2 || work.requests(in: task.id).isEmpty
         }
         lanes = [.running: open.filter { $0.lane == .running }, .attention: waiting]
-        recentAnswers = open.filter { $0.isRecentAnswer }
+        recentAnswers = tasks.compactMap(\.recentAnswer)
+            .filter { $0.isVisible(inbox: inbox, resolutions: resolutions) }
+            .sorted { $0.updatedAt > $1.updatedAt }
         let listed = Set(waiting.map { WorkLink.canonical($0.id) })
         results = pending.filter(\.isResult)
         requests = pending.filter { event in

@@ -58,7 +58,7 @@ struct DashboardView: View {
     @State private var feedback = ""
     @State private var showThoughts = false
     @State private var showResolved = false
-    @State private var showRecent = false
+    @State private var showRecent = true
     @State private var burst: PanelBurst?
 
     private var theme: PanelTheme { look.panelTheme.stationery }
@@ -254,7 +254,9 @@ struct DashboardView: View {
                     section(.running, overview)
                     ForEach(running) { card($0, .running) }
                 }
-                if overview.count(.attention) + running.count == 0 { empty(Lane.running.emptyMessage) }
+                if overview.count(.attention) + running.count == 0 && overview.recentAnswers.isEmpty {
+                    empty(Lane.running.emptyMessage)
+                }
                 recentSection(overview.recentAnswers)
                 resolvedSection
                 thoughtsSection
@@ -276,7 +278,8 @@ struct DashboardView: View {
         ConversationCard(task: task, lane: lane, works: work.items(of: task.id), onWork: showWork,
                          onOpen: { open(task) }, onTick: { tick(task) })
             .overlay { if visit?.id == WorkLink.canonical(task.id) { VisitMark() } }
-            .id(WorkLink.canonical(task.id))
+            .id(lane == .answers && store.tasks.contains(where: { $0.id == task.id && $0.pendingAnswer != nil })
+                ? "answer:" + task.id : WorkLink.canonical(task.id))
     }
 
     @ViewBuilder
@@ -616,7 +619,9 @@ private struct ConversationCard: View {
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 6) {
                         PanelText(task.displayTitle, bold: true, limit: 2).padding(.top, 3)
-                        if let reason = task.reason { PanelText(reason, limit: 3) }
+                        if task.answerEvidence == "unfocused" {
+                            PanelText("回复后未再聚焦", limit: 1)
+                        } else if let reason = task.reason { PanelText(reason, limit: 3) }
                         HStack(spacing: 8) {
                             PanelText(SourceStyle.label(task.source, id: task.id)).fixedSize()
                             if let project = task.projectName {

@@ -6,6 +6,14 @@ struct TaskSnapshot: Decodable {
     let tasks: [AgentTask]
 }
 
+/// An earlier answer can still be unread while a different turn is running.
+/// This is not another conversation, or an event for WorkStore.
+struct PendingAnswer: Decodable {
+    let revision: String
+    let at: String
+    let evidence: String
+}
+
 struct AgentTask: Decodable, Identifiable {
     let id: String
     let source: String
@@ -26,8 +34,11 @@ struct AgentTask: Decodable, Identifiable {
     let reason: String?
     /// Whether something was really requested or broke, rather than guessed from how an answer ends.
     var needsYou: Bool? = nil
+    var pendingAnswer: PendingAnswer? = nil
+    var answerEvidence: String? = nil
+    var interrupted: Bool? = nil
 
-    var needsUser: Bool { needsYou ?? (normalizedStatus == "waiting") }
+    var needsUser: Bool { needsYou ?? (normalizedStatus == "waiting" || interrupted == true) }
     /// Changes with every new answer.
     var revision: String { answerRevision ?? updatedAt }
     var normalizedStatus: String { status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -51,6 +62,18 @@ struct AgentTask: Decodable, Identifiable {
 
     var destination: URL? {
         DestinationURL.forTask(id: id, source: source, raw: url)
+    }
+
+    /// Constructed only for the inbox. Keep the original identity for read receipts.
+    var recentAnswer: AgentTask? {
+        guard let answer = pendingAnswer, !answer.revision.isEmpty else {
+            return isRecentAnswer ? self : nil
+        }
+        return AgentTask(id: id, source: source, familyId: familyId, family: family,
+                         title: title, topicLabel: topicLabel, status: "idle", updatedAt: answer.at,
+                         detail: nil, completed: nil, total: nil, url: url,
+                         answerRevision: answer.revision, lane: .answers, reason: nil,
+                         needsYou: false, answerEvidence: answer.evidence)
     }
 }
 
@@ -173,7 +196,8 @@ final class TaskStore: ObservableObject {
     /// The project threads on screen. One without evidence of its state is only a link, in no lane.
     private func applyProjectThreads(_ threads: [ClaudeProjectThread], now: Date = Date()) {
         var next: [String: (status: String, at: String)] = [:]
-        projectTasks = threads.compactMap { thread in
+        let unique = ClaudeDesktopAX.strongest(threads, key: \.link.threadID, status: \.status)
+        projectTasks = unique.compactMap { thread in
             let id = "claude-project:" + thread.link.threadID, status = thread.status ?? "unknown"
             guard next[id] == nil else { return nil }
             let earlier = projectSince[id]
@@ -189,20 +213,36 @@ final class TaskStore: ObservableObject {
     }
 
     private func publishTasks() {
-        let webIDs = Set(collectorTasks.compactMap { task -> String? in
-            guard task.id.hasPrefix("web:claude:") else { return nil }
-            return UUID(uuidString: String(task.id.dropFirst("web:claude:".count)))?.uuidString.lowercased()
-        })
-        let desktop = desktopTasks.filter { task in
-            guard let uuid = UUID(uuidString: String(task.id.dropFirst("claude-desktop:".count))) else { return true }
-            return !webIDs.contains(uuid.uuidString.lowercased())
-        }
-        tasks = collectorTasks + desktop + projectTasks
-        hasSnapshot = collectorHasSnapshot || !desktop.isEmpty || !projectTasks.isEmpty
+        tasks = Self.combined(collectorTasks, desktopTasks) + projectTasks
+        hasSnapshot = collectorHasSnapshot || !tasks.isEmpty
         message = tasks.isEmpty
             ? (collectorHasSnapshot ? "目前没有观察到任务。" : "等待任务数据。采集器尚未写入 tasks.json。")
             : ""
         onSnapshot?(tasks)
+    }
+
+    /// Only a shared chat UUID establishes that the browser and app show the same chat.
+    static func combined(_ feed: [AgentTask], _ desktop: [AgentTask]) -> [AgentTask] {
+        var output = feed
+        var web: [String: Int] = [:]
+        for (index, task) in feed.enumerated() where task.id.hasPrefix("web:claude:") {
+            web[WorkLink.canonical(task.id)] = index
+        }
+        for local in desktop {
+            guard let index = web[WorkLink.canonical(local.id)] else { output.append(local); continue }
+            let tab = output[index]
+            guard local.lane == .attention || local.lane == .running,
+                  !tab.needsUser, tab.lane != .running || local.lane == .attention else { continue }
+            // Preserve the web identity for receipts and links even if only AX sees activity.
+            let prior = tab.isRecentAnswer ? PendingAnswer(revision: tab.revision, at: tab.updatedAt,
+                                                          evidence: tab.answerEvidence ?? "browser") : nil
+            output[index] = AgentTask(id: tab.id, source: tab.source, familyId: tab.familyId, family: tab.family,
+                                      title: tab.title, topicLabel: tab.topicLabel, status: local.status,
+                                      updatedAt: local.updatedAt, detail: local.detail, completed: nil, total: nil,
+                                      url: tab.url, answerRevision: nil, lane: local.lane, reason: local.reason,
+                                      needsYou: local.needsUser, pendingAnswer: prior)
+        }
+        return output
     }
 
     var isStale: Bool {
@@ -255,7 +295,8 @@ enum SourceStyle {
 
     /// Claude Code sessions opened in the desktop app also call themselves "Claude".
     static func label(_ source: String, id: String) -> String {
-        id.hasPrefix("claude-code:") ? "Claude Code" : label(source)
+        if id.hasPrefix("claude-code-2:") { return "Claude Code Ⅱ" }
+        return id.hasPrefix("claude-code:") ? "Claude Code" : label(source)
     }
 
     static func label(_ source: String) -> String {
@@ -271,6 +312,8 @@ enum SourceStyle {
 
 enum DestinationURL {
     static func forTask(id: String, source: String, raw: String?) -> URL? {
+        // The system's URL handler cannot select a specific local Code profile.
+        guard !id.hasPrefix("claude-code-2:") else { return nil }
         if let raw, let parsed = URL(string: raw),
            let scheme = parsed.scheme?.lowercased() {
             if ["https", "http", "codex"].contains(scheme) { return parsed }
