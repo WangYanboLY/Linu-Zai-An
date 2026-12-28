@@ -39,8 +39,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleURLSchemes</key><array><string>agentpet</string></array>
     <key>CFBundleTypeRole</key><string>Viewer</string>
   </dict></array>
-  <key>CFBundleShortVersionString</key><string>0.10.35</string>
-  <key>CFBundleVersion</key><string>62</string>
+  <key>CFBundleShortVersionString</key><string>0.10.36</string>
+  <key>CFBundleVersion</key><string>63</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -117,6 +117,9 @@ cp -X "$SCRIPT_DIR/../collector/topic_context.py" "$CONTENTS/Resources/topic_con
 cp -X "$SCRIPT_DIR/../collector/topic_labels.py" "$CONTENTS/Resources/topic_labels.py"
 cp -X "$SCRIPT_DIR/../collector/triage.py" "$CONTENTS/Resources/triage.py"
 cp -X "$SCRIPT_DIR/../collector/live_evidence.py" "$CONTENTS/Resources/live_evidence.py"
+cp -X "$SCRIPT_DIR/../collector/codex_frame.py" "$CONTENTS/Resources/codex_frame.py"
+cp -X "$SCRIPT_DIR/../collector/running_codex.py" "$CONTENTS/Resources/running_codex.py"
+cp -X "$SCRIPT_DIR/../collector/mac_codex.py" "$CONTENTS/Resources/mac_codex.py"
 cp -X "$SCRIPT_DIR/../collector/work_items.py" "$CONTENTS/Resources/work_items.py"
 ditto --norsrc --noextattr "$SCRIPT_DIR/../skins" "$CONTENTS/Resources/skins"
 rm "$CONTENTS/Resources/skins/cut_sheets.py"

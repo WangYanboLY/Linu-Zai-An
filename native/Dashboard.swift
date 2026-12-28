@@ -15,12 +15,19 @@ final class DashboardRoute: ObservableObject {
     @Published private(set) var version = 0
     private(set) var page: DashboardPage = .conversations
     private(set) var work: String?
+    private var pendingAttention = false
+
+    func takeAttention() -> Bool {
+        defer { pendingAttention = false }
+        return pendingAttention
+    }
 
     /// Results belong to work, everything else to conversations.
-    func show(_ lane: Lane) { go(lane == .answers ? .work : .conversations, nil) }
+    func show(_ lane: Lane) { go(lane == .answers ? .work : .conversations, nil, attention: lane == .attention) }
     func show(work id: String) { go(.work, id) }
 
-    private func go(_ page: DashboardPage, _ work: String?) {
+    private func go(_ page: DashboardPage, _ work: String?, attention: Bool = false) {
+        pendingAttention = attention
         self.page = page
         self.work = work
         version += 1
@@ -60,6 +67,8 @@ struct DashboardView: View {
     @State private var feedback = ""
     @State private var showThoughts = false
     @State private var showResolved = false
+    @State private var showRequests = true
+    @State private var attentionVisit = 0
     @State private var showRunning = true
     @State private var showRecent = true
     @State private var burst: PanelBurst?
@@ -201,6 +210,9 @@ struct DashboardView: View {
                 conversationScroll(overview, waiting, running, listed)
                     .onAppear { reveal(visit, scroll) }
                     .onChange(of: visit) { reveal($0, scroll) }
+                    .onChange(of: attentionVisit) { _ in
+                        scroll.scrollTo(Lane.attention, anchor: .top)
+                    }
             }
         }
     }
@@ -244,14 +256,17 @@ struct DashboardView: View {
                 if resolutions.storageError != nil { notice("已处理记录暂时无法保存；请检查本机存储。") }
                 if let error = work.storageError { notice(error) }
                 if overview.count(.attention) > 0 {
-                    section(.attention, overview)
-                    ForEach(overview.requests) { event in
-                        let link = conversation(of: event), works = work.items(of: event)
-                        RequestCard(event: event, source: link.map { SourceStyle.label($0.source, id: $0.id) },
-                                    title: link?.name(nil) ?? (works.count == 1 ? works[0].title : "未命名对话"),
-                                    works: works, onWork: { showWork($0, from: event.conversation) }, onOpen: source(event)) { finish(event) }
+                    disclosure(Lane.attention.title, count: overview.count(.attention), isOpen: $showRequests, lane: .attention)
+                        .id(Lane.attention)
+                    if showRequests {
+                        ForEach(overview.requests) { event in
+                            let link = conversation(of: event), works = work.items(of: event)
+                            RequestCard(event: event, source: link.map { SourceStyle.label($0.source, id: $0.id) },
+                                        title: link?.name(nil) ?? (works.count == 1 ? works[0].title : "未命名对话"),
+                                        works: works, onWork: { showWork($0, from: event.conversation) }, onOpen: source(event)) { finish(event) }
+                        }
+                        ForEach(waiting) { card($0, .attention) }
                     }
-                    ForEach(waiting) { card($0, .attention) }
                 }
                 if !running.isEmpty {
                     disclosure(Lane.running.title, count: running.count, isOpen: $showRunning, lane: .running)
@@ -270,13 +285,6 @@ struct DashboardView: View {
             .padding(.leading, 12).padding(.trailing, 14).padding(.vertical, 14)
         }
         .scrollIndicators(.never)
-    }
-
-    private func section(_ lane: Lane, _ overview: Overview) -> some View {
-        HStack(spacing: 6) {
-            LaneBadge(lane: lane, count: overview.count(lane), theme: theme, diameter: 22)
-            DeskHeading(title: lane.title).foregroundStyle(colors.ink)
-        }
     }
 
     private func card(_ task: AgentTask, _ lane: Lane, secondary: Bool = false) -> some View {
@@ -481,6 +489,10 @@ struct DashboardView: View {
         page = route.page
         returnStep = nil
         focus = route.work
+        if route.takeAttention() {
+            showRequests = true
+            attentionVisit += 1
+        }
     }
 
     private func showWork(_ id: String, from conversation: String? = nil, returningTo step: String? = nil) {
@@ -494,6 +506,10 @@ struct DashboardView: View {
     private func locate(_ link: WorkLink, from item: WorkItem, step: String?) {
         let next = ConversationVisit(link: link, work: item, step: step)
         let view = Overview(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions)
+        if view.items(.attention).contains(where: { WorkLink.canonical($0.id) == next.id })
+            || view.requests.contains(where: { $0.concerns(next.id) }) {
+            showRequests = true
+        }
         if view.items(.running).contains(where: { WorkLink.canonical($0.id) == next.id }) {
             showRunning = true
         } else if !view.items(.attention).contains(where: { WorkLink.canonical($0.id) == next.id }),

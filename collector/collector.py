@@ -289,10 +289,29 @@ def attach_answer(task, revision, at, evidence, reason):
                     updated_at=iso_from_ms(at), answer_evidence=evidence)
 
 
-def collect_codex(codex_home, timestamp):
+def frame_task(thread, at, effect, reply):
+    if effect in ("ended", "paused") and not reply:
+        return None
+    family_id, family = project_family(thread["cwd"], "Codex")
+    task = dict(id="codex:" + thread["id"], source="Codex", family_id=family_id, family=family,
+                title=clean_title(thread["name"] or thread["title"], "Codex 任务"),
+                updated_at=iso_from_ms(at), status="idle", detail=None)
+    if effect == "running":
+        task.update(status="working", lane="running")
+    elif effect == "waiting":
+        task.update(status="waiting", lane="attention", needs_you=True, reason="正在等待处理")
+    if reply:
+        revision = "{}:{}".format(reply["seq"], reply["done"] // 1000)
+        attach_answer(task, revision, reply["done"], "unread", "未读回答")
+    return task
+
+
+def collect_codex(codex_home, timestamp, *, frame=None, separate=None):
     """Threads that are running or need the user, then a few recent others."""
     threads = codex_threads(codex_home, timestamp - triage.REQUEST_LIFETIME, include_unread=True)
     if not threads:
+        if frame is not None:
+            frame.read((), {}, timestamp)
         return []
     history = codex_home / "thread_history_1.sqlite"
     identifiers = tuple(thread["id"] for thread in threads)
@@ -313,8 +332,35 @@ def collect_codex(codex_home, timestamp):
     columns = {row["name"] for row in read_sqlite(history, "PRAGMA table_info(thread_turns)")}
     modern = "root_turn_id" in columns or not columns
     placed, recent = [], []
+    if frame is not None:
+        if hasattr(frame, "bind"):
+            frame.bind(codex_home / "state_5.sqlite", history, read_sqlite)
+        frame.read(threads, latest_turn, timestamp)
     for thread in threads:
         turn = latest_turn.get(thread["id"])
+        effect = frame.effect(thread, turn, timestamp, "codex:" + thread["id"] in scheduled) if frame is not None else None
+        if (effect == "running" and turn and turn["status"] == "inProgress"
+                and turn["turn_id"] == frame.readings[thread["id"]][1].turn_id):
+            start_ms = turn["started_at"] * 1000 if type(turn["started_at"]) is int else None
+            if (live_evidence.codex_running(timestamp, start_ms, thread["updated_ms"], None)
+                    or live_evidence.codex_running(timestamp, start_ms, thread["updated_ms"],
+                                                   current_activity(history, turn, timestamp))):
+                effect = None  # Preserve the existing, independently visible indexed task.
+        # Keep a terminal question on the regular path. Its answer receipt and any
+        # real pending request take precedence over replacing it with a running row.
+        preserve = (effect in ("running", "waiting") and turn and turn["status"] in ("completed", "failed")
+                    and timestamp - thread["updated_ms"] <= triage.REQUEST_LIFETIME)
+        if not preserve and effect in ("running", "waiting", "ended", "paused", "internal"):
+            if effect == "internal" and (not turn or turn["status"] not in ("failed", "completed")):
+                continue
+            if effect != "internal" and (effect in ("running","waiting") or (turn and turn["status"]=="inProgress")):
+                reply = unread_turn(history, thread, receipts.get(thread["id"], {}), timestamp) if modern else None
+                display = frame_task(thread, frame.evidence_time(thread["id"]), effect, reply)
+                if display is not None:
+                    if separate is not None:
+                        separate.add(id(display))
+                    placed.append(display)
+                continue
         if not turn:
             continue
         updated_ms = thread["updated_ms"]
@@ -364,6 +410,12 @@ def collect_codex(codex_home, timestamp):
             if answer:
                 revision = "{}:{}".format(answer["seq"], answer["done"] // 1000)
                 attach_answer(task, revision, answer["done"], "unread", "未读回答")
+        if preserve and not task.get("needs_you") and (modern or not task.get("lane")):
+            display = frame_task(thread, frame.evidence_time(thread["id"]), effect, answer)
+            if separate is not None:
+                separate.add(id(display))
+            placed.append(display)
+            continue
         if "lane" in task:
             placed.append(task)
         elif timestamp - updated_ms <= CODEX_RECENT_SECONDS * 1000:
@@ -896,6 +948,10 @@ class Collector:
                 and not claude_home and not any(os.environ.get("AGENT_PET_" + k)
                                                 for k in ("HOME", "CODEX_HOME", "CLAUDE_HOME"))):
             self.extra_profile = user_home / "Library/Application Support/Claude-Second-Account"
+        self.codex_frame = None
+        if sys.platform == 'darwin':
+            from mac_codex import RunningFrame
+            self.codex_frame = RunningFrame(self.codex_home)
         self.topic_labels = TopicLabels(self.home)
         # Only the Mac app has a page for work items so far.
         self.work_items = None if os.name == "nt" else WorkItems(self.home, dispatch_file)
@@ -945,7 +1001,8 @@ class Collector:
 
     def snapshot(self):
         timestamp = now_ms()
-        tasks = collect_codex(self.codex_home, timestamp)
+        separate = set()
+        tasks = collect_codex(self.codex_home, timestamp, frame=getattr(self, "codex_frame", None), separate=separate)
         previous = safe_json(self.home / "tasks.json")
         prior_revisions = {}
         if isinstance(previous, dict) and isinstance(previous.get("tasks"), list):
@@ -982,7 +1039,7 @@ class Collector:
         # Restored old receipts are inbox-only. Never fetch a prompt, infer work
         # or issue a checkpoint for them.
         cutoff = iso_from_ms(timestamp - triage.RESULT_LIFETIME)
-        primary = [t for t in tasks if not (t.get("answer_evidence") == "unread" and t["updated_at"] < cutoff)]
+        primary = [t for t in tasks if id(t) not in separate and not (t.get("answer_evidence") == "unread" and t["updated_at"] < cutoff)]
         contexts = topic_contexts(primary, self.codex_home, self.claude_home) if self.topic_labels.available else {}
         self.topic_labels.attach(primary, contexts)
         # Keep the additional account out of the primary profile's transcript,
