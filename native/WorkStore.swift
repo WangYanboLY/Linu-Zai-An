@@ -122,6 +122,10 @@ final class WorkStore: ObservableObject {
     private let register: GoalRegister
     private var originalItems: [WorkItem] = []
     private var collected: [WorkEvent] = []
+    // Only the original, ungrouped snapshot can establish ledger membership.
+    private var internalIDs: Set<String> = []
+    var hasEventSnapshot: Bool { snapshotStamp != nil }
+    func isInternalEvent(_ id: String) -> Bool { internalIDs.contains(id) }
     private var recordIsReadable = true
     private var linksAreReadable = true
     private var expiry: Task<Void, Never>?
@@ -154,7 +158,16 @@ final class WorkStore: ObservableObject {
             // Keep the last good snapshot when this one cannot be read.
             if let snapshot = try? decoder.decode(Snapshot.self, from: data) {
                 if originalItems != snapshot.works { originalItems = snapshot.works; changed = true }
-                collected = snapshot.events
+                let raw = snapshot.events.map { $0.ledgerEntry }
+                let split = LedgerFrame(events: raw, works: snapshot.works.map { $0.ledgerWork })
+                internalIDs = Set(split.ledgerOnly.map { $0.id }).subtracting(split.published.map { $0.id })
+                // Match in original order. An ID may occur in both groups.
+                var remaining = split.published[...]
+                collected = snapshot.events.indices.compactMap { index in
+                    guard raw[index] == remaining.first else { return nil }
+                    remaining.removeFirst()
+                    return snapshot.events[index]
+                }
                 snapshotStamp = modified
             }
         }
@@ -205,7 +218,7 @@ final class WorkStore: ObservableObject {
 
     func markRead(_ events: [WorkEvent], now: Date = Date()) {
         var next = record
-        for event in events { next.read[event.id] = now; next.seen[event.id] = next.seen[event.id] ?? now }
+        for event in events where !isInternalEvent(event.id) { next.read[event.id] = now; next.seen[event.id] = next.seen[event.id] ?? now }
         store(next, keeping: Set(self.events.map(\.id)))
         if !pending.contains(where: \.isResult) { stopReaction() }
     }
@@ -227,6 +240,8 @@ final class WorkStore: ObservableObject {
 
     private func store(_ next: Record, keeping current: Set<String>) {
         guard next != record else { return }
+        // Keep old receipts in both ledger maps even if they are absent from the view.
+        let current = current.union(internalIDs)
         var next = next
         for path in [\Record.seen, \Record.read] where next[keyPath: path].count > Self.limit {
             let old = next[keyPath: path].filter { !current.contains($0.key) }.sorted { $0.value < $1.value }
@@ -373,5 +388,27 @@ private enum PrivateFile {
             unlink(temporary.path)
             throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
+    }
+}
+
+extension WorkEvent {
+    var ledgerEntry: LedgerEvent {
+        let single = works.count == 1 ? works[0] : nil
+        let other = conversations?.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        var row = LedgerEvent(id: id, kind: kind, purpose: nil)
+        row.sources = works
+        row.workID = single
+        row.workKey = single
+        row.conversationID = conversation
+        row.sideConversationID = other
+        row.isDamaged = (conversations?.isEmpty == false && other == nil)
+        row.at = TimeText.date(at)
+        row.signature = noticeRecipient ?? ""
+        return row
+    }
+}
+private extension WorkItem {
+    var ledgerWork: LedgerWork {
+        LedgerWork(id: id, number: number, state: state.rawValue, conversationID: conversations.first?.id)
     }
 }

@@ -39,8 +39,8 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundleURLSchemes</key><array><string>agentpet</string></array>
     <key>CFBundleTypeRole</key><string>Viewer</string>
   </dict></array>
-  <key>CFBundleShortVersionString</key><string>0.10.34</string>
-  <key>CFBundleVersion</key><string>61</string>
+  <key>CFBundleShortVersionString</key><string>0.10.35</string>
+  <key>CFBundleVersion</key><string>62</string>
   <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
@@ -83,6 +83,7 @@ MACOSX_DEPLOYMENT_TARGET=13.0 swiftc \
   "$SCRIPT_DIR/WorkGoals.swift" \
   "$SCRIPT_DIR/WorkGoalDetails.swift" \
   "$SCRIPT_DIR/WorkPage.swift" \
+  "$SCRIPT_DIR/WorkEventVisibility.swift" \
   "$SCRIPT_DIR/WorkStore.swift" \
   -o "$CONTENTS/MacOS/AgentPet"
 

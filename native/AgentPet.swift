@@ -418,9 +418,7 @@ private final class PetAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         petWindow.orderFrontRegardless()
         cardWindow.orderFrontRegardless()
         startCollector()
-        let pending = pendingNotifications
-        pendingNotifications.removeAll()
-        pending.forEach(open)
+        flushNotificationOpens()
     }
 
     private func playSuona() {
@@ -448,16 +446,28 @@ private final class PetAppDelegate: NSObject, NSApplicationDelegate, NSWindowDel
         // This runs last: handing over a notification can take a moment, and the three seconds start here.
         if hasResult && look.pet.usesOwnArtwork { work.react() }
         if plays { playSuona() }
+        if work.hasEventSnapshot { flushNotificationOpens() }
     }
 
     private func conversation(_ id: String?) -> AgentTask? {
         id.flatMap { id in store.tasks.first { WorkLink.canonical($0.id) == WorkLink.canonical(id) } }
     }
 
+    private func flushNotificationOpens() {
+        guard dashboardWindow != nil, !pendingNotifications.isEmpty else { return }
+        let pending = pendingNotifications
+        pendingNotifications.removeAll()
+        pending.forEach(open)
+    }
+
     /// A result leads to its work, a request to the conversation that can answer it.
     private func open(_ target: NotificationTarget) {
         // The click or link that starts the app comes in before its windows are there.
-        guard dashboardWindow != nil else { pendingNotifications.append(target); return }
+        guard dashboardWindow != nil, target.event == nil || work.hasEventSnapshot else {
+            pendingNotifications.append(target)
+            return
+        }
+        if let key = target.event, work.isInternalEvent(key) { return }
         let event = work.events.first { $0.id == target.event }
         let item = target.work.flatMap(work.item) ?? event.flatMap { work.items(of: $0).first }
         let task = conversation(target.conversation)
