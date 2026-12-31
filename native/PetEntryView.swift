@@ -6,6 +6,9 @@ import SwiftUI
 final class PetEntrance: ObservableObject {
     @Published var state = EntranceState()
     @Published var isCardHovered = false
+    @Published var trick: PetTrick?
+    @Published var reply: PetSaying?
+    var saidAt = 0.0
 }
 
 /// How long the panel stays, remembered between launches.
@@ -58,7 +61,31 @@ enum TextInUse {
     }
 }
 
-/// The pet or the card: a click opens the panel, a drag moves both, a right click changes the look.
+/// NSMenuItem retains its handler for exactly the lifetime of this popup.
+@MainActor
+final class PetActionItem: NSMenuItem {
+    private let invoke: () -> Void
+    init(_ choice: PetTrick.Choice, perform: @escaping (PetTrick.Kind) -> Void) {
+        invoke = { perform(choice.kind) }
+        super.init(title: choice.title, action: #selector(runAction), keyEquivalent: "")
+        target = self
+        image = NSImage(systemSymbolName: choice.symbol, accessibilityDescription: nil)
+    }
+    required init(coder: NSCoder) { fatalError("Pet actions are created in code") }
+    @objc private func runAction(_ sender: NSMenuItem) { invoke() }
+
+    static func menu(theme: String, pet: String, motion: Bool,
+                     perform: @escaping (PetTrick.Kind) -> Void) -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        for choice in PetTrick.actions(theme: theme, pet: pet, motion: motion) {
+            menu.addItem(PetActionItem(choice, perform: perform))
+        }
+        return menu
+    }
+}
+
+/// The pet and its toy share the same action menu. A drag still moves both.
 final class EntryView<Content: View>: NSHostingView<Content> {
     /// Gets 1 for a click, 2 for the second of a double-click and so on.
     var onPress: ((Int) -> Void)?
@@ -68,6 +95,10 @@ final class EntryView<Content: View>: NSHostingView<Content> {
     var onDrop: (() -> Void)?
     var onMenu: (() -> Void)?
     var onHover: ((Bool) -> Void)?
+    var onPlay: (() -> Void)?
+    var onStroke: (() -> Void)?
+    private var downAt: TimeInterval = 0
+    private var stroke = StrokeTracker()
     private var press: PressTracker?
     private var counter = ClickCounter()
     private var clicks = 1
@@ -77,24 +108,36 @@ final class EntryView<Content: View>: NSHostingView<Content> {
     override func hitTest(_ point: NSPoint) -> NSView? { super.hitTest(point) == nil ? nil : self }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func rightMouseDown(with event: NSEvent) {
+    private weak var lastMenuEvent: NSEvent?
+
+    private func requestActions(_ event: NSEvent) {
+        // AppKit may ask menu(for:) before handing the very same press to mouseDown.
+        guard event !== lastMenuEvent else { return }
+        lastMenuEvent = event
+        if press?.isDragging == true { onDrop?() }
+        press = nil
+        stroke = StrokeTracker()
         counter.interrupt()
         onMenu?()
     }
 
-    /// A control-click asks for a menu before it counts as a click.
+    override func rightMouseDown(with event: NSEvent) { requestActions(event) }
+
     override func menu(for event: NSEvent) -> NSMenu? {
-        if event.type == .leftMouseDown { onMenu?() }
+        if event.type == .leftMouseDown && event.modifierFlags.contains(.control) {
+            requestActions(event)
+        }
         return nil
     }
 
     override func mouseDown(with event: NSEvent) {
-        if press?.isDragging == true { onDrop?() }
-        guard !event.modifierFlags.contains(.control) else {
-            press = nil
-            counter.interrupt()
+        if event.modifierFlags.contains(.control) {
+            requestActions(event)
             return
         }
+        if press?.isDragging == true { onDrop?() }
+        downAt = event.timestamp
+        stroke = StrokeTracker()
         clicks = counter.down(event.clickCount)
         press = PressTracker(at: location(of: event))
         onDown?(clicks)
@@ -114,6 +157,9 @@ final class EntryView<Content: View>: NSHostingView<Content> {
             counter.interrupt()
             onDrag?(distance)
             onDrop?()
+        } else if let onPlay, event.timestamp - downAt >= 0.52 || event.modifierFlags.contains(.option) {
+            counter.interrupt()
+            onPlay()
         } else {
             onPress?(clicks)
         }
@@ -129,7 +175,7 @@ final class EntryView<Content: View>: NSHostingView<Content> {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
         guard onHover != nil else { return }
-        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
                                   owner: self, userInfo: nil)
         addTrackingArea(area)
         tracking = area
@@ -139,7 +185,50 @@ final class EntryView<Content: View>: NSHostingView<Content> {
     override func mouseEntered(with event: NSEvent) {
         if let tracking, event.trackingArea === tracking { onHover?(true) } else { super.mouseEntered(with: event) }
     }
+    override func mouseMoved(with event: NSEvent) {
+        if let onStroke, press == nil, NSEvent.pressedMouseButtons == 0 {
+            let point = convert(event.locationInWindow, from: nil)
+            let y = isFlipped ? point.y : bounds.height - point.y
+            if (49...139).contains(y), stroke.move(x: point.x, at: event.timestamp) { onStroke() }
+        }
+        super.mouseMoved(with: event)
+    }
     override func mouseExited(with event: NSEvent) {
+        stroke = StrokeTracker()
         if let tracking, event.trackingArea === tracking { onHover?(false) } else { super.mouseExited(with: event) }
+    }
+}
+
+/// The stationary window keeps its input target. The visual and its live count
+/// move together in this click-through window, even across a task refresh.
+struct ToyOverlay: View {
+    @ObservedObject var store: TaskStore
+    @ObservedObject var work: WorkStore
+    @ObservedObject var inbox: AnswerInbox
+    @ObservedObject var resolutions: ManualResolutionStore
+    let trick: PetTrick
+    let theme: PanelTheme
+    let pet: Pet
+    let ground: CGPoint
+    let home: CGPoint
+
+    var body: some View {
+        // Observe the same data as the desk button, outside the animation clock.
+        let count = TaskBrief(tasks:store.tasks, work:work, inbox:inbox, resolutions:resolutions).taskCount
+        TimelineView(.animation(minimumInterval:1.0/40)) { _ in
+            let now = ProcessInfo.processInfo.systemUptime
+            if let run = trick.pursuit {
+                ChaseScene(plan:run, theme:theme, pet:pet, ground:ground, time:now-trick.start, count:count)
+            } else {
+                let frame = trick.sample(now, pixel:theme.style == .pixel)
+                ZStack {
+                    DeskToken(theme:theme, count:nil, hovering:false, pinned:false, airborne:true)
+                        .rotationEffect(.degrees(frame.spin))
+                    DeskToken(theme:theme, count:count, hovering:false, pinned:false, badgeOnly:true)
+                }
+                .frame(width:44,height:48)
+                .position(x:home.x+frame.toyX, y:home.y-frame.toyRise)
+            }
+        }.allowsHitTesting(false).accessibilityHidden(true)
     }
 }

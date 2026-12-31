@@ -1,5 +1,19 @@
 import Foundation
 
+struct GoalWording: Codable, Equatable {
+    let topic: String
+    let title: String
+    let phase: String
+}
+struct PublicGoal: Codable, Equatable {
+    let title: String
+    let phase: String
+}
+struct VerifiedCount: Equatable {
+    let done: Int
+    let total: Int
+}
+
 struct WorkStepAnchor: Hashable {
     let goal: String
     let step: String
@@ -8,6 +22,8 @@ struct WorkStepAnchor: Hashable {
 /// Optional, local-only assignment register. The collector and the user's corrections keep their original IDs.
 struct WorkGoals: Equatable {
     var registered = false
+    var summaries: [String: PublicGoal] = [:]
+    var counts: [String: VerifiedCount] = [:]
     var groups: [String: GoalGroup] = [:]
     var owners: [String: String] = [:]
     var phases: [String: String] = [:]
@@ -66,7 +82,7 @@ struct WorkGoals: Equatable {
             let conversations = (parts.flatMap(links) + verified).filter { found.insert(WorkLink.canonical($0.id)).inserted }
             rows.append(WorkItem(id: key, number: goal.taskID, project: nil, title: goal.title, owner: nil,
                                  state: closed.contains(key) ? .done : .open, stage: phases[key] ?? goal.status,
-                                 completed: nil, total: nil,
+                                 completed: counts[key]?.done, total: counts[key]?.total,
                                  updatedAt: parts.compactMap(\.updatedAt).max() ?? asOf, conversations: conversations))
         }
         return rows
@@ -96,6 +112,93 @@ final class GoalRegister {
 
     // ISO8601DateFormatter can silently roll February 30 into March.
     // Only a valid local receipt can advance a step or set its cutoff.
+    /// The public digest is an explicit allowlist. Local titles and evidence stay local.
+    static func publicInput(_ goal: Object) -> PublicGoal? {
+        guard let digest = goal["public_summary"] as? Object,
+              let title = digest["title"] as? String, let phase = digest["phase"] as? String,
+              !title.isEmpty, title.count <= 80, !phase.isEmpty, phase.count <= 64 else { return nil }
+        return PublicGoal(title: title, phase: phase)
+    }
+
+    /// Count distinct milestones of this goal. A null progress intentionally suppresses the bar.
+    static func verified(_ goal: Object) -> VerifiedCount? {
+        guard let task = goal["task_id"] as? String, !task.isEmpty,
+              let marks = goal["milestones"] as? [Object], !marks.isEmpty,
+              let steps = goal["steps"] as? [Object] else { return nil }
+        let source = goal["progress"] as? Object
+        if goal.keys.contains("progress") && source == nil { return nil }
+        var indexed = [String: Object]()
+        for step in steps {
+            guard let id = step["step_id"] as? String, !id.isEmpty,
+                  step["task_id"] as? String == task, (step["goal_id"] as? String ?? task) == task, indexed[id] == nil else { return nil }
+            indexed[id] = step
+        }
+        func needsReview(_ item: Object) -> Bool {
+            if item["requires_acceptance"] as? Bool == true { return true }
+            if item["required_action"] as? String == "accepted" { return true }
+            let reviewer = (item["reviewer"] as? String ?? "").trimmingCharacters(in: .whitespaces)
+            return !reviewer.isEmpty || (item["done_when"] as? String ?? "").contains("验收")
+        }
+        func passed(_ step: Object, review: Bool) -> Bool {
+            let status = step["status"] as? String ?? ""
+            guard !["暂停", "已撤回", "已退回", "退修", "withdrawn"].contains(status) else { return false }
+            let rows = step["board_evidence"] as? [Object] ?? []
+            if rows.isEmpty {
+                if ["已验收", "accepted"].contains(status) { return true }
+                return !review && ["已完成", "已交付", "completed"].contains(status)
+            }
+            var accepted = Set<String>(), live = Set<String>(), void = Set<String>()
+            var last: String?
+            for row in rows {
+                guard let post = row["post_id"] as? String, !post.isEmpty,
+                      let author = row["author"] as? String, !author.isEmpty,
+                      let ref = row["ref"] as? String, !ref.isEmpty,
+                      let action = row["action"] as? String else { return false }
+                if action == "withdrawn" {
+                    guard let target = row["target_post_id"] as? String, !target.isEmpty else { return false }
+                    void.insert(target)
+                } else if action == "accepted" || action == "completed" {
+                    live.insert(post)
+                    last = post
+                    if action == "accepted" { accepted.insert(post) }
+                }
+            }
+            guard let last, !void.contains(last) else { return false }
+            if ["已验收", "accepted"].contains(status) { return true }
+            return !(review ? accepted : live).subtracting(void).isEmpty
+        }
+        var taken = Set<String>()
+        var unique = [String: (Set<String>, String, Bool)]()
+        for mark in marks {
+            guard let id = mark["milestone_id"] as? String, !id.isEmpty,
+                  let condition = mark["done_when"] as? String, !condition.isEmpty,
+                  let members = mark["step_ids"] as? [String], !members.isEmpty,
+                  members.allSatisfy({ indexed[$0] != nil }),
+                  (mark["task_id"] as? String ?? task) == task,
+                  (mark["goal_id"] as? String ?? task) == task else { return nil }
+            let value = (Set(members), condition, needsReview(mark) || needsReview(goal))
+            if let old = unique[id] {
+                guard old == value else { return nil }
+                continue
+            }
+            guard taken.isDisjoint(with: members) else { return nil }
+            taken.formUnion(members)
+            unique[id] = value
+        }
+        let done = unique.values.filter { ids, _, review in
+            ids.allSatisfy { id in
+                guard let step = indexed[id] else { return false }
+                return passed(step, review: review || needsReview(step))
+            }
+        }.count
+        if let source {
+            guard let n = source["completed"] as? Int, let total = source["total"] as? Int,
+                  total == unique.count, (0...total).contains(n) else { return nil }
+            return VerifiedCount(done: min(n, done), total: total)
+        }
+        return VerifiedCount(done: done, total: unique.count)
+    }
+
     private func receiptTime(_ text: String?) -> Date? {
         guard let text, let time = TimeText.date(text) else { return nil }
         let strict = DateFormatter()
@@ -218,6 +321,11 @@ final class GoalRegister {
         }
         for goal in rows {
             guard let task = goal["task_id"] as? String, let group = result.groups[WorkGoals.row(task)] else { continue }
+            let goalKey = WorkGoals.row(task)
+            if ids.contains(task), !result.closed.contains(goalKey) {
+                result.summaries[goalKey] = Self.publicInput(goal)
+            }
+            result.counts[goalKey] = Self.verified(goal)
             let fields = ["short_phase","phase","blocked_by"]
             result.phases[WorkGoals.row(task)] = fields.compactMap { goal[$0] as? String }.first { !$0.isEmpty }
             for step in goal["steps"] as? [Object] ?? [] {

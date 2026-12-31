@@ -8,8 +8,8 @@
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>AgentPet</AssemblyName>
     <RootNamespace>AgentPet</RootNamespace>
-    <AssemblyTitle>Agent Pet</AssemblyTitle>
-    <Product>Agent Pet</Product>
+    <AssemblyTitle>狸奴 · Linu</AssemblyTitle>
+    <Product>狸奴 · Linu</Product>
     <LangVersion>latest</LangVersion>
     <Nullable>enable</Nullable>
     <ImplicitUsings>disable</ImplicitUsings>

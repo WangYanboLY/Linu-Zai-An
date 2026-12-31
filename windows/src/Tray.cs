@@ -20,7 +20,7 @@ sealed class Tray : IDisposable
 
     public Tray(Action<System.Drawing.Point?> clicked, Action<AgentTask> opened)
     {
-        icon = new Forms.NotifyIcon { Text = "Agent Pet", Icon = Draw(), Visible = true };
+        icon = new Forms.NotifyIcon { Text = "狸奴", Icon = Draw(), Visible = true };
         icon.MouseUp += (_, _) => clicked(Forms.Cursor.Position);
         icon.BalloonTipClicked += (_, _) => { if (latest != null) opened(latest); };
         SystemEvents.UserPreferenceChanged += OnPreferenceChanged;

@@ -83,7 +83,7 @@ sealed class PetView : FrameworkElement
         }
         answers = overview.Count(Lane.Answers);
         UpdatePlayback();
-        AutomationProperties.SetName(this, "Agent Pet，" + string.Join("，", Lanes.All.Select(lane => $"{Lanes.Title(lane)} {overview.Count(lane)}")));
+        AutomationProperties.SetName(this, "狸奴，" + string.Join("，", Lanes.All.Select(lane => $"{Lanes.Title(lane)} {overview.Count(lane)}")));
         InvalidateVisual();
     }
 

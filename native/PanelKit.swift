@@ -400,7 +400,7 @@ struct DeskHeading: View {
 }
 
 struct DeskSymbol: View {
-    enum Kind { case conversation, checklist }
+    enum Kind { case conversation, checklist, chart }
     let kind: Kind
     let selected: Bool
     @Environment(\.panelTheme) private var theme
@@ -410,7 +410,10 @@ struct DeskSymbol: View {
             let ink = selected ? theme.colors.ink : theme.colors.muted
             let wash = selected ? (theme.frame?.accent ?? theme.colors.running) : theme.colors.paper
             if theme.style == .pixel {
-                let rows = kind == .conversation ? [
+                let rows = kind == .chart ? [
+                    "......##.", "......##.", "...##.##.", "...##.##.", "##.##.##.",
+                    "##.##.##.", "##.##.##.", ".........", "#########"
+                ] : kind == .conversation ? [
                     ".#######.", "#+++++++#", "#+++++++#", "#+#+#+#+#",
                     "#+++++++#", "#+++++++#", ".##++###.", "..#+#....", "..##....."
                 ] : [
@@ -439,6 +442,11 @@ struct DeskSymbol: View {
                 pen.stroke(speech, with: .color(ink), style: stroke)
                 for x in [5.5, 9.0, 12.5] {
                     pen.fill(Path(ellipseIn: CGRect(x: x - 0.95, y: 7.15, width: 1.9, height: 1.9)), with: .color(ink))
+                }
+            case .chart:
+                for (x, y) in [(2.0, 10.0), (8.0, 6.0), (14.0, 2.0)] {
+                    let bar = Path(roundedRect: CGRect(x: x, y: y, width: 2.7, height: 15 - y), cornerRadius: 0.9)
+                    pen.fill(bar, with: .color(ink))
                 }
             case .checklist:
                 let sheet = Path(roundedRect: CGRect(x: 2.7, y: 2.9, width: 12.6, height: 13.9), cornerRadius: 2.8)

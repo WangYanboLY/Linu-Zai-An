@@ -2,11 +2,13 @@ import AppKit
 import SwiftUI
 
 // Synthetic data in a temporary folder and a window that is never shown. Run from the project root in zsh.
-// swiftc -parse-as-library native/{AnswerInbox,Claude*,Dashboard,DeskArt,Dispatch*,L*,Manual*,P*,SkinLibrary,TaskStore,ThoughtStore,Work*,test_pet_interaction}.swift -o /tmp/test_pet_interaction && /tmp/test_pet_interaction
+// swiftc -parse-as-library native/{AnswerInbox,Claude*,Dashboard,DeskArt,Dispatch*,L*,Manual*,P*,SkinLibrary,SoulCore,TaskAssistant,TaskStore,ThoughtStore,TokenTracker,Work*,test_pet_interaction}.swift -o /tmp/test_pet_interaction && /tmp/test_pet_interaction
 @main
 @MainActor
 struct PetInteractionTests {
     static func main() {
+        machineBreath()
+        play()
         entrance()
         clicks()
         counting()
@@ -23,6 +25,112 @@ struct PetInteractionTests {
         brief()
         events()
         print("Pet interaction tests passed")
+    }
+
+    static func machineBreath() {
+        typealias Tick = MachineBreath.Sample
+        var cpu = MachineBreath()
+        cpu.update(at:0,enabled:true) { Tick(user:0,system:0,idle:0,nice:0) }
+        precondition(cpu.percent == nil)
+        cpu.update(at:1,enabled:true) { fatalError("refresh burst") }
+        cpu.update(at:3,enabled:true) { Tick(user:40,system:40,idle:10,nice:10) }
+        precondition(cpu.percent == 90 && cpu.pressure == 0)
+        for i in 2...22 {
+            cpu.update(at:3*Double(i),enabled:true) { Tick(user:UInt32(100*i),system:40,idle:10,nice:10) }
+        }
+        precondition(cpu.halfCycle(asleep:false,working:false) == 6)
+        precondition(cpu.halfCycle(asleep:false,working:true) == 5)
+        precondition(cpu.halfCycle(asleep:true,working:false) == 11)
+        cpu.update(at:90,enabled:true) { Tick(user:2400,system:40,idle:10,nice:10) }
+        precondition(cpu.percent == nil && cpu.pressure == 0)
+        cpu.update(at:93,enabled:false) { fatalError("sampling disabled") }
+        precondition(cpu.percent == nil)
+        print("PASS CPU deltas, isolated spike, cadence limits, resume and off")
+    }
+
+    static func play() {
+        precondition(PetTrick.reaction(to:"摸摸头") == .nuzzle)
+        precondition(PetTrick.reaction(to:"晚安！") == .snooze)
+        precondition(PetTrick.reaction(to:"跳一下") == .hop)
+        precondition(PetTrick.reaction(to:"狸奴你好呀") == .hello)
+        precondition(PetTrick.reaction(to:"陪我玩毛线球") == nil)
+        precondition(PetTrick.reaction(to:"接住！") == .catchToy)
+        for kind in PetTrick.Kind.allCases {
+            let left = PetTrick(kind: kind, start: 0, onLeft: true)
+            let right = PetTrick(kind: kind, start: 0, onLeft: false)
+            for pixel in [true, false] {
+                var reach = 0.0
+                for step in 0...200 {
+                    let t = Double(step) * left.duration / 200
+                    let a = left.sample(t, pixel: pixel), b = right.sample(t, pixel: pixel)
+                    if left.hasToy { precondition(abs(a.toyX + b.toyX) < 0.001 && abs(a.dx + b.dx) < 0.001) }
+                    precondition(a.toyX >= 0 && a.toyX <= 48 && a.toyRise >= 0 && a.toyRise <= 30)
+                    precondition(abs(a.dx) <= 9 && a.rise <= 14)
+                    reach = max(reach, a.toyX)
+                    if step == 0 || step == 200 { precondition(abs(a.toyX)+abs(a.rise)+abs(a.dx) < 0.01) }
+                    if pixel { precondition(a.spin == 0 && a.lean == 0 && a.toyX.truncatingRemainder(dividingBy: 2) == 0) }
+                }
+                precondition(left.hasToy ? reach > 36 : reach == 0)
+            }
+        }
+        var players = PetSkin.all.map { "pixel/" + $0.id }
+        players += ["dog","penguin","cat","bunny","bear","duck","jellyfish","mouse","lamb"].map { "line/" + $0 }
+        players += ["cat","shiba","penguin","hamster","duck","seal","redpanda","hedgehog","capybara"].map { "pencil/" + $0 }
+        precondition(PetTrick.reaction(to:"追皮球") == .volley)
+        precondition(ToyRun.Gait.of("custom/cat") == nil)
+        for key in players {
+            for side in [PetPlacement.Side.left,.right] {
+                for kind in PetTrick.toys {
+                    let screen = CGRect(x:0,y:0,width:1000,height:800)
+                    let pet = CGRect(x:400,y:200,width:124,height:158)
+                    let card = PetPlacement.card(pet:pet,side:side,visible:screen)
+                    for page in [nil, CGRect(x:side == .left ? 94:570,y:100,width:250,height:600)] {
+                        let run = ToyRun.plan(key:key,kind:kind,pet:pet,card:card,visible:screen,obstacle:page)!
+                        precondition(run.crosses == (page != nil))
+                        let home = run.toyOrigin(run.sample(0))
+                        let away = run.sample(run.duration * 0.49)
+                        precondition(abs(run.toyOrigin(away).x-home.x) > 32)
+                        precondition(abs(away.body) > 0 || run.crosses)
+                        for number in [0, 1, 12, 100] {
+                            for t in [0.0,0.187,0.246,0.49,0.59,0.68,0.92,1.0] {
+                                let f = run.sample(run.duration * t)
+                                let object = run.toyOrigin(f)
+                                let label = run.badgeOrigin(f,count:number)
+                                precondition(abs(label.x-object.x) <= 20 && (0...6).contains(object.y-label.y))
+                                precondition(abs(object.y-home.y+f.bounce) <= 0.501)
+                                if t == 0 || t == 1 {
+                                    precondition(abs(label.x-home.x) < 0.001 && abs(label.y-home.y) < 0.001)
+                                }
+                            }
+                        }
+                        for i in 0...1000 {
+                            let f = run.sample(Double(i)/1000*run.duration)
+                            precondition(f.bounce >= 0 && f.lift >= 0 && f.tension >= 0 && f.tension <= 1)
+                            if i < 187 || i >= 870 { precondition(abs(f.ball-run.distance) < 0.001) }
+                            if i == 0 || i == 1000 { precondition(abs(f.body)+abs(f.spin)+abs(f.lift)<0.001) }
+                            if i == 187 || i == 490 || i == 590 {
+                                precondition(f.reach > 0.99 && abs(f.paw-f.ball) <= 16)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let suite = "local.linu.test."+UUID().uuidString
+        let d = UserDefaults(suiteName:suite)!
+        defer { d.removePersistentDomain(forName:suite) }
+        let bag = (0..<8).compactMap { _ in
+            PetSaying.make("变个魔术",motion:.hello,pet:"pixel/calico",defaults:d).charm
+        }
+        precondition(Set(bag).count == 8)
+        print("PASS three contact beats, edge reversal, \(players.count) pets, moving counts and eight different surprises")
+        var s = StrokeTracker()
+        precondition(!s.move(x: 12, at: 1))
+        precondition(!s.move(x: 70, at: 1.15))
+        precondition(!s.move(x: 24, at: 1.25))
+        precondition(s.move(x: 72, at: 1.43))
+        precondition(!s.move(x: 24, at: 3))
+        print("PASS play motion symmetry, pixel grid, contact, home, and strokes")
     }
 
     static func entrance() {
@@ -191,13 +299,6 @@ struct PetInteractionTests {
         _ = state.click(.pet, count: 1)
         precondition(!state.makeWayForPicker() && state.selected == nil)
 
-        var dismissal = PickerDismissal()
-        precondition(!dismissal.isSamePress(in: 7, at: .zero))
-        dismissal.closed(byPressIn: 7, at: CGPoint(x: 50, y: 50))
-        precondition(dismissal.isSamePress(in: 7, at: CGPoint(x: 51, y: 50)) && !dismissal.isSamePress(in: 7, at: CGPoint(x: 51, y: 50)))
-        dismissal.closed(byPressIn: 7, at: CGPoint(x: 50, y: 50))
-        precondition(!dismissal.isSamePress(in: 8, at: CGPoint(x: 50, y: 50)))
-
         // On a common screen the picker finds room beside the pinned panel or covers as little as it can, always whole.
         let screen = CGRect(x: 0, y: 0, width: 1920, height: 1055), pet = CGRect(x: 1768, y: 28, width: 124, height: 158)
         let card = PetPlacement.card(pet: pet, side: .left, visible: screen)
@@ -223,145 +324,43 @@ struct PetInteractionTests {
         prefs.set(["line": all[1].pets[1].id], forKey: "petByTheme")
         let look = PetLook(defaults: prefs, loadThemes: { all })
         let initial = look.key
-        let menu = PetStyleSession(defaults: prefs)
-        menu.open(.quick)
-        precondition(menu.visible(all).map(\.id) == ["pixel", "pictures/line"])
-        let page = menu.page(in: all, current: look.theme)
-        precondition(page.id == "pixel" && look.key == initial)
-        precondition(LookPicker.size(for: page, entry: menu.entry).height == 432)
-        menu.open(.full)
-        precondition(menu.visible(all).count == all.count && menu.page(in: all, current: look.theme).id == "line")
-        precondition(LookPicker.size(for: look.theme, entry: menu.entry).height == 474)
-        let fullIDs = all.map(\.id)
-        menu.open(.full)
-        menu.set("line", hidden: false, all: fullIDs)
-        menu.open(.quick)
-        precondition(PetStyleMenu.visibleIDs(fullIDs, entry: menu.entry, hidden: menu.hidden) == ["pixel", "line", "pictures/line"], "在菜单栏恢复线条后，右键菜单应出现它")
-        menu.set("pencil", hidden: false, all: fullIDs)
-        let reopened = PetStyleSession(defaults: prefs)
-        reopened.open(.quick)
-        precondition(reopened.hidden.isEmpty, "两款都恢复后，重开应没有隐藏项")
-        reopened.set("line", hidden: true, all: fullIDs)
-        reopened.set("pictures/line", hidden: true, all: fullIDs)
-        precondition(reopened.hidden == ["line", "pictures/line"], "自带和自加的主题都应能藏")
-        precondition(look.key == initial, "隐藏标签不应改动选中的主题")
-        let visible = reopened.page(in: all, current: look.theme)
-        look.choose(visible.pets[0], in: visible)
-        precondition(look.theme.id == "pixel" && look.pet.id == visible.pets[0].id)
-        precondition(PetLook(defaults: prefs, loadThemes: { all }).key == look.key)
-        look.choose(all[1])
-        precondition(look.key == initial)
-
-        // 每款主题都能藏起和恢复，最后一款藏不掉；用单独的偏好域
-        do {
-            let suite = "pet-style-test-" + UUID().uuidString
-            let own = UserDefaults(suiteName: suite)!
-            defer { own.removePersistentDomain(forName: suite) }
-            let key = PetStyleMenu.hiddenKey
-            let full = ["pixel", "line", "pencil", "nai", "otto", "pictures/line"]
-            let entries: [PetStyleMenu.Entry] = [.quick, .full]
-            let session = PetStyleSession(defaults: own)
-            let load = { (saved: Any?) -> Void in
-                own.set(saved, forKey: key)
-                session.open(.quick)
-            }
-            let quick = { (ids: [String]) -> [String] in
-                PetStyleMenu.visibleIDs(ids, entry: .quick, hidden: session.hidden)
-            }
-            let hides = { (id: String, ids: [String]) -> Bool? in
-                PetStyleMenu.tabAction(for: id, all: ids, hidden: session.hidden)?.hides
-            }
-            own.set("keep", forKey: "unrelated")
-
-            // 旧值：缺失或不是字符串数组用默认，空、单、双项原样
-            let broken: [Any?] = [nil, 7, "line", ["line", 3] as [Any]]
-            for saved in broken {
-                load(saved)
-                precondition(session.hidden == ["line", "pencil"], "缺失或损坏时应只藏线条和简笔彩铅")
-            }
-            for saved in [[], ["line"], ["pencil"], ["line", "pencil"]] as [[String]] {
-                let expected = full.filter { !saved.contains($0) }
-                load(saved)
-                precondition(session.hidden == Set(saved), "旧值应原样读出")
-                precondition(quick(full) == expected, "旧值应原样生效")
-            }
-
-            // 两个入口里逐款藏起、恢复；菜单栏始终列全部
-            for entry in entries {
-                for id in full {
-                    let others = full.filter { $0 != id }
-                    load([String]())
-                    session.open(entry)
-                    precondition(hides(id, full) == true, "每款都应能藏")
-                    session.set(id, hidden: true, all: full)
-                    precondition(session.hidden == [id], "应只藏这一款")
-                    precondition(quick(full) == others, "右键菜单应只少这一款")
-                    precondition(hides(id, full) == false, "藏起后应能恢复")
-                    precondition(PetStyleMenu.visibleIDs(full, entry: .full, hidden: session.hidden) == full, "菜单栏应列全部")
-                    session.set(id, hidden: false, all: full)
-                    precondition(session.hidden.isEmpty, "应能单独恢复")
-                }
-            }
-
-            // 每款分别只剩一款：两个入口都没有隐藏动作，过期动作写不进去，重开不变
-            for last in full {
-                let others = full.filter { $0 != last }
-                load([String]())
-                for id in others { session.set(id, hidden: true, all: full) }
-                for entry in entries {
-                    session.open(entry)
-                    precondition(hides(last, full) == nil, "最后一款不应有隐藏动作")
-                    session.set(last, hidden: true, all: full)
-                    precondition(quick(full) == [last], "过期动作不应藏掉最后一款")
-                    precondition(own.stringArray(forKey: key) == others.sorted(), "被拒的动作不应改偏好")
-                }
-                let again = PetStyleSession(defaults: own)
-                again.open(.quick)
-                precondition(again.hidden == Set(others), "重开后应保持原样")
-                for id in others { session.set(id, hidden: false, all: full) }
-                precondition(session.hidden.isEmpty, "其余各款都应能恢复")
-            }
-
-            // 另一处先藏了一款，这边的旧动作要按最新偏好复查
-            load(["line", "pencil", "nai", "otto"])
-            let stale = PetStyleSession(defaults: own)
-            stale.open(.full)
-            session.set("pixel", hidden: true, all: full)
-            stale.set("pictures/line", hidden: true, all: full)
-            precondition(stale.hidden == session.hidden, "被拒后应同步到最新偏好")
-            precondition(quick(full) == ["pictures/line"], "最后一款应留下")
-
-            // 唯一可见的主题卸载：露出第一款但不写偏好，装回后照旧
-            let rest = full.filter { $0 != "pictures/line" }
-            let before = own.stringArray(forKey: key)
-            precondition(quick(rest) == ["pixel"], "应露出第一款")
-            precondition(hides("pixel", rest) == nil, "兜底的一款不应有动作")
-            precondition(hides("line", rest) == false, "其余各款应能恢复")
-            session.set("pixel", hidden: true, all: rest)
-            session.set("pictures/line", hidden: true, all: rest)
-            precondition(own.stringArray(forKey: key) == before, "兜底和不在场的主题都不应写入偏好")
-            precondition(quick(full) == ["pictures/line"], "装回后应照旧")
-            session.set("nai", hidden: false, all: rest)
-            precondition(quick(rest) == ["pixel", "nai"], "恢复别款时兜底的一款应留下")
-            precondition(quick(full + ["pictures/new"]) == ["pixel", "nai", "pictures/line", "pictures/new"], "装回和新加的主题应直接可见")
-
-            // 全部被藏的坏值：露第一款，恢复别款后两款都在
-            load(full)
-            precondition(quick(full) == ["pixel"], "全藏时应露出第一款")
-            precondition(hides("pixel", full) == nil, "全藏时第一款不应有动作")
-            session.set("otto", hidden: false, all: full)
-            precondition(quick(full) == ["pixel", "otto"], "恢复别款不应让第一款消失")
-
-            // 不在场的主题不占可见数，偏好保留；同一 id 只算一款
-            load(["line", "pictures/away"])
-            session.set("nai", hidden: true, all: full)
-            precondition(session.hidden == ["line", "nai", "pictures/away"], "不在场主题的偏好应保留")
-            precondition(hides("pixel", ["pixel", "line"]) == nil, "不在场的主题不应算作可见")
-            precondition(PetStyleMenu.tabAction(for: "pixel", all: ["pixel", "pixel"], hidden: []) == nil, "同一 id 应只算一款")
-
-            precondition(own.string(forKey: "unrelated") == "keep", "其他偏好不应变化")
-            precondition(look.key == initial, "选中的主题不应变化")
+        // Retired quick-menu preferences must neither remove a status-bar tab nor be rewritten.
+        prefs.set(all.map(\.id), forKey: "hiddenMenuStyles")
+        precondition(look.themes.map(\.id) == all.map(\.id))
+        precondition(look.key == initial && LookPicker.size(for: look.theme).height == 474)
+        for page in look.themes {
+            look.choose(page)
+            precondition(look.theme.id == page.id)
+            look.choose(page.pets[0], in: page)
+            precondition(look.pet.id == page.pets[0].id)
         }
+        precondition(prefs.stringArray(forKey: "hiddenMenuStyles") == all.map(\.id))
+        let reopened = PetLook(defaults: prefs, loadThemes: { all })
+        precondition(reopened.key == look.key && reopened.themes.count == all.count)
+
+        var performed = [PetTrick.Kind]()
+        for (theme, pet, toy, move) in [("pixel","cream","拨毛线球",PetTrick.Kind.peek),
+                                         ("pixel","puppy","追皮球",.hop),
+                                         ("line","jellyfish","推贝壳",.drift),
+                                         ("pencil","penguin","抛毛帽",.wiggle),
+                                         ("nai","nai","晃晃布丁",.wiggle),
+                                         ("otto","otto","推滚木",.wiggle)] {
+            let menu = PetActionItem.menu(theme: theme, pet: pet, motion: true) { performed.append($0) }
+            precondition(menu.items.count == 4 && menu.items[0].title == toy)
+            precondition(menu.items.allSatisfy { $0.isEnabled && $0.action != nil && $0.submenu == nil })
+            let n = performed.count
+            menu.performActionForItem(at: 1)
+            precondition(performed.count == n+1 && performed.last == move)
+        }
+        let still = PetTrick.actions(theme: "line", pet: "dog", motion: false)
+        precondition(still.map(\.kind) == [.nuzzle,.snooze])
+        for choice in still {
+            let trick = PetTrick(kind: choice.kind, start: 0, onLeft: true, still: true)
+            let frame = trick.sample(0.5, pixel:false)
+            precondition(!trick.hasToy && frame.dx == 0 && frame.lean == 0 && frame.rise == 0)
+            precondition(frame.heart > 0 || frame.rest)
+        }
+        print("PASS status-bar themes, remembered skin, five action menus, reduced motion")
     }
 
     static func textInUse() {
@@ -526,7 +525,7 @@ struct PetInteractionTests {
         precondition(brief.unread == 0 && brief.attention == 0 && !brief.entries.contains { $0.lane == .attention })
 
         let size = NSHostingView(rootView: TaskPreview(theme: .pixel, brief: brief)).fittingSize
-        precondition(size.width == 304 && size.height > 60)
+        precondition(size.width == 346 && size.height > 60 && size.height < 450)
     }
 
     // MARK: Real events in a window that never comes on screen
@@ -569,7 +568,14 @@ struct PetInteractionTests {
         send(.rightMouseDown, 20, 20)
         send(.leftMouseDown, 20, 20, .control)
         send(.leftMouseUp, 20, 20, .control)
-        precondition(pressed == 1 && menus == 1 && dropped == 1)
+        precondition(pressed == 1 && menus == 2 && dropped == 1)
+        let control = NSEvent.mouseEvent(with: .leftMouseDown, location: CGPoint(x:15,y:15),
+                                         modifierFlags:.control, timestamp: 1, windowNumber:window.windowNumber,
+                                         context:nil, eventNumber:2, clickCount:1, pressure:1)!
+        _ = view.menu(for: control)
+        view.mouseDown(with: control)
+        send(.leftMouseUp, 20, 20, .control)
+        precondition(pressed == 1 && menus == 3 && dropped == 1)
         // Three clicks in a row, then a drag that the system still counts as part of the row.
         counts = []
         downs = []

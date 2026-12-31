@@ -59,6 +59,17 @@ class ReceiptTests(unittest.TestCase):
         self.assertLessEqual(len(rows), 1)
         return rows[0] if rows else {}
 
+    def test_running_clock_uses_turn_start_not_activity(self):
+        self.turn("a", 1, NOW - 111000)
+        self.assertEqual(self.snapshot()["started_at"], collector.iso_from_ms(NOW - 111000))
+
+    def test_clock_does_not_follow_newer_turn(self):
+        self.turn("a", 1, NOW - 50000, NOW - 30000)
+        self.assertEqual(self.snapshot()["duration_ms"], 20000)
+        self.turn("b", 2, NOW - 10000, NOW - 2000, False)
+        self.state.execute("UPDATE thread_read_receipts SET last_published_turn='b'")
+        self.assertNotIn("duration_ms", self.snapshot())
+
     def test_long_turn_activity_is_scoped_and_needs_known_start(self):
         self.turn("a", 1, NOW - DAY * 2, NOW - DAY, False, NOW - 200)
         self.turn("b", 2, NOW - DAY, personal=False)

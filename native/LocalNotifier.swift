@@ -207,6 +207,14 @@ final class LocalNotifier: NSObject, UNUserNotificationCenterDelegate {
         let title: String
         let body: String
         let silent: Bool
+        var completion: (@MainActor (Bool) -> Void)? = nil
+
+        init(title: String, body: String, target: NotificationTarget, silent: Bool) {
+            self.title = title
+            self.body = body
+            self.target = target
+            self.silent = silent
+        }
 
         /// "交办 · 做完了，等你看" over the work's title. A long reason moves into the body.
         init(_ event: WorkEvent, work: WorkItem?, conversation: AgentTask?, silent: Bool) {
@@ -236,7 +244,18 @@ final class LocalNotifier: NSObject, UNUserNotificationCenterDelegate {
     /// answers from System Settings afterwards, so a change made there counts without a restart.
     func notify(_ event: WorkEvent, work: WorkItem?, conversation: AgentTask?, silent: Bool = false) {
         guard !event.id.isEmpty, event.id.utf8.count <= 1024 else { return }
-        pending.append(Message(event, work: work, conversation: conversation, silent: silent))
+        enqueue(Message(event, work: work, conversation: conversation, silent: silent))
+    }
+
+    func assistantNotice(title: String, body: String, target: NotificationTarget, quiet: Bool = false,
+                         completion: (@MainActor (Bool) -> Void)? = nil) {
+        var message = Message(title: title, body: body, target: target, silent: quiet)
+        message.completion = completion
+        enqueue(message)
+    }
+
+    private func enqueue(_ message: Message) {
+        pending.append(message)
         guard pending.count == 1 else { return }
         center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, error in
             if let error {
@@ -245,6 +264,7 @@ final class LocalNotifier: NSObject, UNUserNotificationCenterDelegate {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if granted { self.pending.forEach(self.schedule) }
+                else { self.pending.forEach { $0.completion?(false) } }
                 self.pending.removeAll()
             }
         }
@@ -257,7 +277,9 @@ final class LocalNotifier: NSObject, UNUserNotificationCenterDelegate {
         if !message.silent { content.sound = .default }
         content.userInfo = ["taskID": message.target.conversation, "workID": message.target.work,
                             "eventID": message.target.event].compactMapValues { $0 }
+        let completion = message.completion
         center.add(UNNotificationRequest(identifier: "agent-pet.\(UUID().uuidString)", content: content, trigger: nil)) { error in
+            Task { @MainActor in completion?(error == nil) }
             if let error {
                 notificationLogger.error("Could not schedule local notification: \(error.localizedDescription, privacy: .public)")
             }

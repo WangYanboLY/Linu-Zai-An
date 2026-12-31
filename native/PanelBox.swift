@@ -552,40 +552,6 @@ struct PanelTrim: View {
         let bounds = CGRect(origin: .zero, size: size)
         draw.stroke(box.inset(by: 3.8).path(in: bounds), with: .color(Color(hex: 0xFFD466)), lineWidth: 4)
         draw.stroke(box.inset(by: 3).path(in: bounds), with: .color(Color(hex: 0xFFF9DB)), lineWidth: 1.7)
-        draw.translateBy(x: trimCenter(size.width), y: 0)
-        let ink = theme.colors.ink
-        var glint = Path()
-        glint.move(to: CGPoint(x: -17, y: 10))
-        glint.addQuadCurve(to: CGPoint(x: -7, y: 8.1), control: CGPoint(x: -11, y: 7.8))
-        draw.stroke(glint, with: .color(.white.opacity(0.8)), style: StrokeStyle(lineWidth: 2.4, lineCap: .round))
-        draw.dot(CGPoint(x: -3, y: 8), 1.15, 1.15, .white.opacity(0.8))
-        var ledge = Path()
-        ledge.move(to: CGPoint(x: -42, y: 37))
-        ledge.addQuadCurve(to: CGPoint(x: 42, y: 37), control: CGPoint(x: 0, y: 33))
-        draw.stroke(ledge, with: .color(ink.opacity(0.56)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-        for side: CGFloat in [-1, 1] {
-            func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: side * x, y: y) }
-            draw.dot(p(13, 19), 5.1, 5.8, ink)
-            draw.dot(p(13, 19), 4.3, 5, Color(hex: 0x81B65B))
-            draw.dot(p(12.7, 19), 2.95, 3.7, Color(hex: 0x282B1F))
-            draw.dot(CGPoint(x: side * 12.7 - 1, y: 17.4), 1.25, 1.25, .white)
-            draw.dot(CGPoint(x: side * 12.7 + 1.55, y: 20.7), 0.56, 0.56, .white)
-            draw.dot(p(23, 25), 4.6, 2.1, Color(hex: 0xFFA073))
-            draw.dot(p(22, 24.6), 1.1, 1.1, .white.opacity(0.8))
-            draw.dot(p(27, 35), 8.7, 6.7, ink)
-            draw.dot(p(27, 35), 7.2, 5.2, Color(hex: 0xFFCA48))
-            draw.dot(p(27, 33), 4.4, 1.6, Color(hex: 0xFFF2AC))
-            var toes = Path()
-            for x: CGFloat in [25, 29] {
-                toes.move(to: p(x, 40))
-                toes.addLine(to: p(x, 37.6))
-            }
-            draw.stroke(toes, with: .color(ink), style: StrokeStyle(lineWidth: 1.2, lineCap: .round))
-        }
-        var smile = Path()
-        smile.move(to: CGPoint(x: -4.7, y: 25))
-        smile.addQuadCurve(to: CGPoint(x: 4.7, y: 25), control: CGPoint(x: 0, y: 28.8))
-        draw.stroke(smile, with: .color(ink), style: StrokeStyle(lineWidth: 1.9, lineCap: .round))
     }
 
     private func storefront(_ draw: inout GraphicsContext, _ size: CGSize) {

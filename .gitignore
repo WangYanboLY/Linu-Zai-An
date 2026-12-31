@@ -10,3 +10,17 @@ windows/bin/
 windows/obj/
 windows/tests/bin/
 windows/tests/obj/
+
+# Local credentials, signing materials and personal tracker data
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.pem
+*.key
+*.keychain*
+人员映射.json
+账册席号.json
+token-tracker-names.json
+给狸奴的话.txt

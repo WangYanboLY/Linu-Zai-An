@@ -209,7 +209,7 @@ sealed class Dashboard : UserControl
         var buttons = Kit.Row(8,
             kit.IconButton(Icon.Refresh, "立即刷新", 26, () => { ReloadWanted?.Invoke(); Fill(); }),
             kit.IconButton(Icon.Close, "关闭面板", 26, () => Closed?.Invoke()),
-            kit.IconButton(Icon.Power, "退出 Agent Pet", 26, () => QuitWanted?.Invoke()));
+            kit.IconButton(Icon.Power, "退出 狸奴", 26, () => QuitWanted?.Invoke()));
         var row = Kit.Columns((picker, true), (buttons, false));
         row.Margin = new Thickness(12, kit.TitleInset, 14, 0);
         return new Grid { Children = { new TitleStripes(kit.Theme), row, Edge(kit.Rule(), VerticalAlignment.Bottom) } };

@@ -37,7 +37,7 @@ extension AgentTask {
 
     @MainActor
     func isVisible(inbox: AnswerInbox, resolutions: ManualResolutionStore) -> Bool {
-        SourceCategory.allCases.contains { $0.includes(source) }
+        forReader && SourceCategory.allCases.contains { $0.includes(source) }
             && !inbox.isRead(self) && !resolutions.isResolved(id: id)
     }
 }
@@ -57,6 +57,7 @@ struct Overview {
     init(tasks: [AgentTask], work: WorkStore, inbox: AnswerInbox, resolutions: ManualResolutionStore) {
         showingNewAnswer = work.showingNewResult
         let open = tasks.filter { $0.isVisible(inbox: inbox, resolutions: resolutions) }.sorted { $0.updatedAt > $1.updatedAt }
+        let hidden = Set(tasks.filter { !$0.forReader }.map { WorkLink.canonical($0.id) })
         let asking = work.events.filter { !$0.isResult }, pending = work.pending
         // A conversation that asked more than once is listed by its open requests, so each is ticked on its own.
         let waiting = open.filter { task in
@@ -68,9 +69,9 @@ struct Overview {
             .filter { $0.isVisible(inbox: inbox, resolutions: resolutions) }
             .sorted { $0.updatedAt > $1.updatedAt }
         let listed = Set(waiting.map { WorkLink.canonical($0.id) })
-        results = pending.filter(\.isResult)
+        results = pending.filter { $0.isResult && !$0.onlyInternal(hidden) }
         requests = pending.filter { event in
-            guard !event.isResult else { return false }
+            guard !event.isResult, !event.onlyInternal(hidden) else { return false }
             guard let id = event.conversation else { return true }
             return !listed.contains(where: event.concerns) && !resolutions.isResolved(id: id)
         }
@@ -103,6 +104,10 @@ struct Conversation: Decodable, Identifiable {
     let updatedAt: String?
     let url: String?
 
+    var audience: String? = nil
+    var seat: String? = nil
+    var familiar: Bool? = nil
+    var forReader: Bool { audience != "internal" && audience != "relay" }
     var destination: URL? { DestinationURL.forTask(id: id, source: source, raw: url) }
 }
 
@@ -129,9 +134,9 @@ final class ConversationLibrary: ObservableObject {
     func conversations(in category: SourceCategory, matching query: String) -> [Conversation] {
         let words = query.split(separator: " ")
         return conversations.filter { conversation in
-            category.includes(conversation.source) && words.allSatisfy { word in
+            conversation.forReader && category.includes(conversation.source) && words.allSatisfy { word in
                 conversation.title.localizedCaseInsensitiveContains(word)
-                    || conversation.project?.localizedCaseInsensitiveContains(word) == true
+                    || conversation.seat?.localizedCaseInsensitiveContains(word) == true
             }
         }
     }

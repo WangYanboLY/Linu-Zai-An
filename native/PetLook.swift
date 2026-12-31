@@ -37,7 +37,7 @@ final class PetLook: ObservableObject {
         defaults.set(theme.id, forKey: Self.themeKey)
     }
 
-    /// Opening the quick picker can show a visible page without replacing a hidden active pet.
+    /// A pet may be chosen immediately after selecting its theme in the menu bar.
     func choose(_ pet: Pet, in page: PanelTheme? = nil) {
         if let page, page.id != theme.id {
             guard let target = themes.first(where: { $0.id == page.id }),

@@ -20,6 +20,9 @@ struct WorkPage: View {
     /// Requests the user has dealt with together with their conversation.
     let isHandled: (WorkEvent) -> Bool
     let empty: AnyView
+    var phase: Binding<AssistantPhase?> = .constant(nil)
+    var routeVersion = 0
+    @ObservedObject private var local = AssistantLocal.shared
 
     /// What stays closed below the list. One opens at a time.
     private enum Fold { case others, history, quota }
@@ -29,31 +32,93 @@ struct WorkPage: View {
     @StateObject private var summary = DispatchSummary.shared
     @State private var showMissed = false
     @State private var fold: Fold?
+    @State private var expandedTopics = Set<String>()
 
     var body: some View {
         let shelf = WorkShelf(work: work, isHandled: isHandled)
-        ScrollViewReader { scroll in
-            ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
-                    header(shelf)
-                    if fold == .quota && summary.available { DispatchStrip(rows: summary.rows) }
-                    if showMissed { missed(shelf) }
-                    if !shelf.current.isEmpty {
-                        list(shelf.current)
-                    } else if shelf.groups.isEmpty && shelf.loose.isEmpty {
-                        empty
-                    } else {
-                        PanelText("现在没有在办的任务").foregroundStyle(theme.colors.muted).padding(.vertical, 8)
-                    }
-                    folds(shelf)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.leading, 12).padding(.trailing, 14).padding(.vertical, 10)
+        let selected = phase.wrappedValue
+        let shown = shelf.selection(selected)
+        let personal = local.visible(selected, now: Date())
+        VStack(spacing: 0) {
+            if selected != nil || summary.canOpen || !shelf.missed.isEmpty {
+                header(shelf).padding(.horizontal, 15).padding(.top, 8)
             }
-            .scrollIndicators(.never)
-            .onAppear { summary.refresh(); reveal(focus, shelf, scroll) }
-            .onChange(of: focus) { reveal($0, shelf, scroll) }
+            ScrollViewReader { scroll in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 9) {
+                        if fold == .quota && summary.available { DispatchStrip(rows: summary.rows) }
+                        if selected == nil && showMissed { missed(shelf) }
+                        if let selected, selected == .action || selected == .results {
+                            ForEach(shelf.loose.filter { $0.isResult == (selected == .results) }) { event in
+                                RequestCard(event: event, title: title(of: event), onOpen: source(event)) { onFinish(event) }
+                            }
+                        }
+                        if !personal.isEmpty {
+                            if selected == nil { PanelText("我的待办", bold: true).foregroundStyle(theme.colors.ink) }
+                            reminders(personal)
+                        }
+                        if !shown.isEmpty {
+                            ForEach(WorkTopic.sections(shown.map { $0.displaying(summary.detail($0.item.number)) })) { section in
+                                let isExpanded = expandedTopics.contains(section.id)
+                                TopicDeck(group: section, expanded: isExpanded) {
+                                    if isExpanded { expandedTopics.remove(section.id) } else { expandedTopics.insert(section.id) }
+                                }
+                                if isExpanded { list(section.lines, showsCalls: selected == .results || selected == .action) }
+                            }
+                        } else if personal.isEmpty && selected == nil && shelf.calling.isEmpty && shelf.loose.isEmpty {
+                            if shelf.groups.isEmpty && shelf.history.isEmpty { empty }
+                            else { noMatch("暂无在办任务") }
+                        } else if let selected, personal.isEmpty,
+                                  !shelf.loose.contains(where: { $0.isResult ? selected == .results : selected == .action }) {
+                            noMatch("暂无相关事项")
+                        }
+                        if selected == nil { folds(shelf) }
+                        if let error = local.error { PanelText(error).foregroundStyle(theme.colors.muted) }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 12).padding(.trailing, 14).padding(.top, 8).padding(.bottom, 12)
+                    .id("work-top")
+                }
+                .scrollIndicators(.never)
+                .onAppear { summary.refresh(); reveal(focus, shelf, scroll) }
+                .onChange(of: focus) { reveal($0, shelf, scroll) }
+                .onChange(of: selected) { _ in
+                    if focus == nil { expandedTopics.removeAll(); scroll.scrollTo("work-top", anchor: .top) }
+                }
+                .onChange(of: routeVersion) { _ in
+                    if focus == nil { expandedTopics.removeAll(); scroll.scrollTo("work-top", anchor: .top) }
+                }
+            }
         }
+    }
+
+    private func noMatch(_ title: String) -> some View {
+        Text(title).font(.system(size: 14)).foregroundStyle(theme.colors.muted)
+            .frame(maxWidth: .infinity).padding(.vertical, 28)
+    }
+
+    private func reminders(_ rows: [PersonalReminder]) -> some View {
+        VStack(spacing: 0) {
+            ForEach(rows) { r in
+                if r.id != rows.first?.id { PanelRule(faint: true) }
+                Button { local.toggle(r.id) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: r.done ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(theme.mark).font(.system(size: 16))
+                        PanelText(r.title, bold: true, limit: 2).strikethrough(r.done)
+                        Spacer(minLength: 0)
+                        if let due = r.due {
+                            Text(due, format: .dateTime.month(.defaultDigits).day().hour().minute())
+                                .monospacedDigit().font(.system(size: 13)).fixedSize()
+                                .padding(.horizontal, 5).padding(.vertical, 3)
+                                .background(!r.done && due <= Date() ? theme.colors.attention.opacity(0.38) : .clear,
+                                            in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }.padding(.horizontal, 11).padding(.vertical, 10).contentShape(Rectangle())
+                        .foregroundStyle(theme.colors.ink)
+                }.buttonStyle(.plain).help(r.done ? "恢复待办" : "完成待办")
+            }
+        }.padding(3).panelFrame(theme.colors.card)
     }
 
     private func reveal(_ id: String?, _ shelf: WorkShelf, _ scroll: ScrollViewProxy) {
@@ -64,6 +129,7 @@ struct WorkPage: View {
             guard let group = work.goals.groups[id], group.steps.contains(where: { $0.stepID == step }) else { return nil }
             return WorkStepAnchor(goal: group.taskID, step: step)
         }
+        if let line = shelf.current.first(where: { $0.id == id }) { expandedTopics.insert(line.topic.id) }
         destinationStep = anchor
         opened.insert(id)
         if shelf.calling.contains(where: { $0.id == id }) { showMissed = true }
@@ -78,29 +144,34 @@ struct WorkPage: View {
 
     // MARK: Around the list
 
-    /// What waits for the user without a line below, and the way to the progress page. One line for both.
-    @ViewBuilder
     private func header(_ shelf: WorkShelf) -> some View {
         let requests = shelf.missed.filter { !$0.isResult }.count
-        let text = TaskBrief.restText(attention: requests, answers: shelf.missed.count - requests)
-        if text != nil || summary.canOpen {
-            HStack(spacing: 8) {
-                if let text {
-                    toggle(text, isOpen: showMissed) { showMissed.toggle() }
-                        .padding(.horizontal, 6)
-                        .background(theme.color(requests > 0 ? .attention : .answers).opacity(0.4),
-                                    in: PanelBox(theme.style, .control, themeID: theme.id))
-                }
-                Spacer(minLength: 0)
-                if summary.canOpen {
-                    if summary.available {
-                        progressPage
-                            .contextMenu {
-                                Button(fold == .quota ? "收起余量" : "查看余量") { toggleQuota() }
-                            }
-                            .accessibilityAction(named: Text(fold == .quota ? "收起余量" : "查看余量")) { toggleQuota() }
-                    } else { progressPage }
-                }
+        let results = shelf.missed.count - requests
+        return HStack(spacing: 9) {
+            if let selected = phase.wrappedValue {
+                Button { phase.wrappedValue = nil } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.left")
+                        PanelText(selected.rawValue, bold: true, limit: 1)
+                    }.foregroundStyle(theme.colors.ink).frame(height: 24)
+                }.buttonStyle(.plain)
+            }
+            if phase.wrappedValue == nil && requests + results > 0 {
+                let text = requests > 0 && results > 0 ? "\(requests + results) 项" : (requests > 0 ? "\(requests) 项待处理" : "\(results) 项待看")
+                toggle("另有 " + text, isOpen: showMissed) { showMissed.toggle() }
+                    .padding(.horizontal, 6)
+                    .background(theme.color(requests > 0 ? .attention : .answers).opacity(0.35),
+                                in: PanelBox(theme.style, .control, themeID: theme.id))
+            }
+            Spacer(minLength: 0)
+            if summary.canOpen {
+                if summary.available {
+                    progressPage
+                        .contextMenu {
+                            Button(fold == .quota ? "收起余量" : "查看余量") { toggleQuota() }
+                        }
+                        .accessibilityAction(named: Text(fold == .quota ? "收起余量" : "查看余量")) { toggleQuota() }
+                } else { progressPage }
             }
         }
     }
@@ -197,7 +268,7 @@ struct WorkPage: View {
         let item = line.item, isOpen = opened.contains(item.id)
         let detail = summary.detail(item.number)
         return WorkCard(line: line.displaying(detail), detail: detail, conversations: work.conversations(of: item),
-                        pending: isOpen || line.call != nil ? work.pending(for: item) : [], tasks: tasks,
+                        pending: isOpen || line.call != nil ? work.pending(for: item).filter { $0.isResult || !isHandled($0) } : [], tasks: tasks,
                         library: library, isOpen: isOpen, showsCalls: showsCalls,
                         onToggle: { if opened.remove(item.id) == nil { opened.insert(item.id) } },
                         onOpen: onOpen, onLocate: { onLocate($0, item, $1) }, source: source, onFinish: onFinish,
@@ -230,7 +301,7 @@ struct WorkShelf {
 
     @MainActor
     init(work: WorkStore, now: Date = Date(), isHandled: (WorkEvent) -> Bool = { _ in false }) {
-        let pending = work.pending
+        let pending = work.pending.filter { $0.isResult || !isHandled($0) }
         let waiting = Set(pending.flatMap { work.items(of: $0).map(\.id) })
         func rank(_ item: WorkItem) -> Int { waiting.contains(item.id) ? 0 : (item.state == .running ? 1 : 2) }
         func isCurrent(_ item: WorkItem) -> Bool {
@@ -254,10 +325,34 @@ struct WorkShelf {
         let shortlist = TaskBrief.Shortlist(work: work, now: now, isHandled: isHandled)
         let listed = Set((shortlist.current + shortlist.calling).map(\.id))
         current = shortlist.current
+        currentIDs = Set(shortlist.current.map(\.id))
+        resultIDs = Set(pending.filter(\.isResult).flatMap { work.items(of: $0).map(\.id) })
         calling = shortlist.calling
         missed = shortlist.missed
         others = active.filter { !listed.contains($0.id) }.map { TaskBrief.Line(item: $0) }
     }
+
+    /// Filters are views onto this shelf. Never infer progress from a chat ending.
+    func selection(_ phase: AssistantPhase?) -> [TaskBrief.Line] {
+        guard let phase else { return current }
+        if phase == .risk || phase == .personal { return [] }
+        let lines = current + calling + others
+        if phase == .results { return lines.filter { resultIDs.contains($0.id) } }
+        if phase == .action { return lines.filter { $0.call == .attention } }
+        let pool = (phase == .done || phase == .paused)
+            ? lines + history.map { TaskBrief.Line(item: $0) } : lines
+        return pool.filter { line in
+            let item = line.item
+            if phase == .running && line.call == .attention { return false }
+            let state = AssistantPhase.classify(state: item.state, stage: TaskBrief.Line.short(item.stage) ?? item.stage, needsUser: false)
+            if phase == .running && item.state == .open {
+                return state == .running && (item.stage == "在办" || currentIDs.contains(item.id))
+            }
+            return state == phase
+        }
+    }
+    private let resultIDs: Set<String>
+    private let currentIDs: Set<String>
 
     /// Everything but history, by project. The page only asks whether there is any.
     var groups: [Group] {

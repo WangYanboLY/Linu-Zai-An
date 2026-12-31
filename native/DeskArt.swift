@@ -7,16 +7,20 @@ struct DeskToken: View {
     let count: Int?
     let hovering: Bool
     let pinned: Bool
+    var badgeOnly = false
+    var airborne = false
     @Environment(\.accessibilityReduceMotion) private var reducedMotion
 
     private var lifted: Bool { (hovering || pinned) && !reducedMotion }
 
     var body: some View {
         Group {
-            if theme.id == "otto" {
+            if badgeOnly && theme.style != .pixel {
+                if let count { badge(count, theme.id == "otto" ? .black : Color(hex: 0xAB503D)) }
+            } else if theme.id == "otto" {
                 otto
             } else if theme.style == .pixel {
-                PixelToy(look: .of(theme), count: count, lifted: lifted, lit: hovering || pinned, pinned: pinned)
+                PixelToy(look: .of(theme), count: count, lifted: lifted, lit: hovering || pinned, pinned: pinned, badgeOnly: badgeOnly)
             } else {
                 drawn(DrawnToy.of(theme))
             }
@@ -30,7 +34,7 @@ struct DeskToken: View {
         ZStack {
             Ellipse().fill(.black.opacity(lifted ? 0.07 : 0.15))
                 .frame(width: lifted ? 17 : 23, height: 3)
-                .blur(radius: 1.2).offset(y: 19)
+                .blur(radius: 1.2).offset(y: 19).opacity(airborne ? 0 : 1)
             Canvas { pen, _ in
                 pen.translateBy(x: 21, y: 26)
                 toy.draw(pen, rim: Color(hex: pinned ? 0xF3CF7A : 0xF6F1E3))
@@ -41,7 +45,7 @@ struct DeskToken: View {
         }
     }
 
-    /// Stays in the corner while the object moves.
+    /// A separate, upright layer follows the toy without inheriting its rotation.
     private func badge(_ count: Int, _ fill: Color) -> some View {
         Text(verbatim: "\(count)")
             .font(.system(size: count > 99 ? 9 : 10, weight: .bold, design: .rounded)).monospacedDigit()
@@ -60,7 +64,7 @@ struct DeskToken: View {
         ZStack {
             Ellipse().fill(.black.opacity(lifted ? 0.07 : 0.15))
                 .frame(width: lifted ? 17 : 23, height: 3)
-                .blur(radius: 1.2).offset(y: 18)
+                .blur(radius: 1.2).offset(y: 18).opacity(airborne ? 0 : 1)
             Canvas { pen, _ in
                 pen.translateBy(x: 22, y: 22)
                 let paper = Color.white, ink = Color(hex: 0x2A2928)
@@ -91,7 +95,7 @@ struct DeskToken: View {
 
 /// Two-point cells leave a whole-point rim at both backing scales.
 /// Prepare each palette and the opaque blocks once, outside the drawing loop.
-private struct PixelLook {
+struct PixelLook {
     struct Block {
         let rect: CGRect
         let normal: CGColor
@@ -643,6 +647,8 @@ private struct PixelToy: View {
     let lit: Bool
     let pinned: Bool
 
+    var badgeOnly = false
+
     /// Five by seven points, for the count.
     private static let digits: [Character: [String]] = [
         "0": [".###.", "##.##", "##.##", "##.##", "##.##", "##.##", ".###."],
@@ -664,6 +670,7 @@ private struct PixelToy: View {
                 let rim = PixelLook.color(pinned ? 0xF3CF7A : 0xF6F1E3)
                 let lift: CGFloat = lifted ? -2 : 0
                 func fill(_ rect: CGRect, _ color: CGColor) { pen.setFillColor(color); pen.fill([rect]) }
+                if !badgeOnly {
                 for cell in look.blocks {
                     fill(cell.rect.offsetBy(dx: 0, dy: lift).insetBy(dx: -1, dy: -1), rim)
                 }
@@ -671,6 +678,7 @@ private struct PixelToy: View {
                     fill(cell.rect.offsetBy(dx: 0, dy: lift), lit ? cell.bright : cell.normal)
                 }
 
+                }
                 guard let count else { return }
                 let text = "\(count)"
                 let width = max(text.count * 6 + 5, 13)
@@ -1034,29 +1042,13 @@ private struct DrawnToy {
 struct InkLeaf<Content: View>: View {
     let theme: PanelTheme
     @ViewBuilder let content: () -> Content
-    @Environment(\.accessibilityReduceTransparency) private var opaque
-    private let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
-
     var body: some View {
         let colors = theme.stationery.colors
         content()
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
-            .padding(.horizontal, 14).padding(.vertical, 7)
-            .background {
-                if !opaque { shape.fill(.thinMaterial) }
-                shape.fill(colors.card.opacity(opaque ? 1 : 0.79))
-                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-                shape.strokeBorder(colors.ink.opacity(0.17), lineWidth: 0.7)
-            }
-            .background {
-                shape.fill(colors.desk.opacity(opaque ? 1 : 0.85))
-                    .overlay(shape.strokeBorder(colors.ink.opacity(0.2), lineWidth: 0.65))
-                    .padding(.horizontal, 10).offset(y: 9)
-                shape.fill(colors.paper.opacity(opaque ? 1 : 0.9))
-                    .overlay(shape.strokeBorder(colors.ink.opacity(0.18), lineWidth: 0.65))
-                    .padding(.horizontal, 5).offset(y: 4.5)
-            }
-            .padding(.horizontal, 4).padding(.top, 2).padding(.bottom, 12)
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .panelFrame(colors.paper, lifted: true, depth: 3)
+            .padding(4)
             .foregroundStyle(colors.ink)
             .environment(\.panelTheme, theme.stationery)
             .environment(\.colorScheme, .light)

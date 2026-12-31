@@ -37,6 +37,12 @@ struct AgentTask: Decodable, Identifiable {
     var pendingAnswer: PendingAnswer? = nil
     var answerEvidence: String? = nil
     var interrupted: Bool? = nil
+    var audience: String? = nil
+    var seat: String? = nil
+    var familiar: Bool? = nil
+    var startedAt: String? = nil
+    var durationMs: Int? = nil
+    var forReader: Bool { audience != "internal" && audience != "relay" }
 
     var needsUser: Bool { needsYou ?? (normalizedStatus == "waiting" || interrupted == true) }
     /// Changes with every new answer.
@@ -66,6 +72,7 @@ struct AgentTask: Decodable, Identifiable {
 
     /// Constructed only for the inbox. Keep the original identity for read receipts.
     var recentAnswer: AgentTask? {
+        guard forReader else { return nil }
         guard let answer = pendingAnswer, !answer.revision.isEmpty else {
             return isRecentAnswer ? self : nil
         }
@@ -73,7 +80,8 @@ struct AgentTask: Decodable, Identifiable {
                          title: title, topicLabel: topicLabel, status: "idle", updatedAt: answer.at,
                          detail: nil, completed: nil, total: nil, url: url,
                          answerRevision: answer.revision, lane: .answers, reason: nil,
-                         needsYou: false, answerEvidence: answer.evidence)
+                         needsYou: false, answerEvidence: answer.evidence,
+                         audience: audience, seat: seat, familiar: familiar)
     }
 }
 

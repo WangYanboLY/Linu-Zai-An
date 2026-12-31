@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "Agent Pet Tab Observer",
+  "name": "狸奴 · Linu Tab Observer",
   "version": "0.3.0",
-  "description": "Show open ChatGPT and Claude conversations, and the ones listed in their sidebars, in the local Agent Pet.",
+  "description": "Show open ChatGPT and Claude conversations, and the ones listed in their sidebars, in Linu on this device.",
   "permissions": ["tabs", "scripting"],
   "host_permissions": [
     "https://chatgpt.com/*",

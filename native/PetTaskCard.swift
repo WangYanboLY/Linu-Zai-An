@@ -77,6 +77,8 @@ struct TaskBrief: Equatable {
     let rest: String?
     /// Every task of the page, those without a line here too. The number on the desk object.
     let taskCount: Int
+    let highlights: [Line]
+    let topics: [TopicGroup]
 
     @MainActor
     init(tasks: [AgentTask], work: WorkStore, inbox: AnswerInbox, resolutions: ManualResolutionStore, now: Date = Date()) {
@@ -152,6 +154,8 @@ struct TaskBrief: Equatable {
         let missed = calls.filter { call in call.items.allSatisfy { !listed.contains($0) } }
         lines = shown
         taskCount = shortlist.current.count
+        topics = WorkTopic.sections(shortlist.current)
+        highlights = topics.compactMap { $0.lines.first }
         rest = Self.restText(tasks: taskCount - shown.count,
                              attention: missed.filter { !$0.isResult }.count, answers: missed.filter(\.isResult).count)
     }
@@ -172,6 +176,27 @@ extension TaskBrief {
         /// A request or an unread result that waits for the user, nil when neither does.
         var call: Lane? = nil
         var phase: String? = nil
+        var wording: GoalWording? = nil
+        var topic: WorkTopic { wording.flatMap { WorkTopic(rawValue: $0.topic) } ?? .of(item) }
+        var shortTitle: String {
+            wording?.title ?? WorkTopic.caption(item)
+        }
+        var plainPhase: String {
+            if let asked { return asked }
+            if let text = wording?.phase, !text.isEmpty { return text }
+            if item.stage.contains("改判") || item.stage == "正在核对关键证据" { return "核对关键证据" }
+            if item.stage == "待接线和实机验证" { return "待接入和实测" }
+            if item.stage.contains("两种架构都待实机验证") { return "待两种架构实测" }
+            if item.stage.contains("长对话漏标") && item.stage.contains("误报") { return "排查漏报和误报" }
+            if item.stage.contains("等可用测试桌面") { return "等测试环境" }
+            if item.id.hasPrefix("goal:"), !item.stage.isEmpty, !item.stage.contains("%"), !item.stage.contains("％") {
+                let clauses = item.stage.split(whereSeparator: { "，。；\n".contains($0) }).map(String.init)
+                if let action = clauses.last, clauses.count > 1,
+                   ["等","待","未","另"].contains(where:action.hasPrefix), action.count <= 12 { return action }
+                if let clause = clauses.first, clause.count <= 12 { return clause }
+            }
+            return phase ?? Self.short(item.stage) ?? state
+        }
 
         /// Change the label only. Membership and alerts still use the original status.
         func displaying(_ detail: DispatchDetail?) -> Self {
@@ -195,13 +220,12 @@ extension TaskBrief {
         /// The figures of the count, or else a short stage. Never a percentage.
         var progress: String {
             if let count { return "\(count.completed)/\(count.total)" }
-            return asked ?? phase ?? Self.short(item.stage) ?? state
+            return plainPhase
         }
 
         /// For a screen reader, which cannot see the color behind the line.
         var spoken: String {
-            let call = count == nil ? nil : asked
-            return [item.title, call, progress].compactMap { $0 }.joined(separator: "，")
+            [shortTitle, plainPhase, count == nil ? nil : progress].compactMap { $0 }.joined(separator: "，")
         }
 
         private var asked: String? {
@@ -286,7 +310,7 @@ extension TaskBrief {
             }
 
             let lines = work.items.filter { !work.goals.registered || work.goals.groups[$0.id] != nil }
-                .map { Line(item: $0, call: calls[$0.id]) }.sorted {
+                .map { Line(item: $0, call: calls[$0.id], wording: work.wording[$0.id]) }.sorted {
                 (rank($0), $1.item.updatedAt ?? "", $0.id) < (rank($1), $0.item.updatedAt ?? "", $1.id)
             }
             // Records with the same id are one task. Only one in hand takes the id, so history never pushes it out.
@@ -307,11 +331,12 @@ struct TaskCardEntry: View {
     @ObservedObject var look: PetLook
     @ObservedObject var entrance: PetEntrance
     let onPress: () -> Void
+    var onPlay: () -> Void = {}
 
     var body: some View {
         let brief = TaskBrief(tasks: store.tasks, work: work, inbox: inbox, resolutions: resolutions)
         let isSelected = entrance.state.selected == .card
-        TaskCard(theme: look.panelTheme, brief: brief, isSelected: isSelected, isHovered: entrance.isCardHovered)
+        TaskCard(theme: look.panelTheme, brief: brief, isSelected: isSelected, isHovered: entrance.isCardHovered, away: entrance.trick?.hasToy == true)
             .frame(width: PetPlacement.cardSize.width, height: PetPlacement.cardSize.height)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("当前任务 \(brief.taskCount) 个，待看 \(brief.unread)，需要处理 \(brief.attention)")
@@ -319,6 +344,7 @@ struct TaskCardEntry: View {
             .accessibilityHint(brief.entries.first.map { "\($0.status)，\($0.title)" + ($0.note.map { "，\($0)" } ?? "") } ?? "")
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
             .accessibilityAction(.default, onPress)
+            .accessibilityAction(named: "陪狸奴玩", onPlay)
     }
 }
 
@@ -329,9 +355,172 @@ struct TaskCard: View {
     let brief: TaskBrief
     let isSelected: Bool
     let isHovered: Bool
+    var away = false
 
     var body: some View {
         DeskToken(theme: theme, count: brief.taskCount, hovering: isHovered, pinned: isSelected)
+            .opacity(away ? 0 : 1)
+    }
+}
+
+/// A reading order only. Neither topic nor folder is evidence that two jobs are the same.
+enum WorkTopic: String, CaseIterable, Identifiable {
+    case research = "科研", pet = "桌宠", system = "系统", creative = "创作", other = "其他"
+    var id: String { rawValue }
+    // 百套配色 012 百人一首 · MetBrewer Hokusai1. Keep hue stable between views.
+    var pigment: UInt32 {
+        switch self {
+        case .research: return 0x224B5E
+        case .pet: return 0xDF7E66
+        case .system: return 0x94B594
+        case .creative: return 0xEDC775
+        case .other: return 0x6D2F20
+        }
+    }
+    var color: Color { Color(hex: pigment) }
+    func paper(_ theme: PanelTheme, _ strength: CGFloat) -> Color {
+        PanelTheme.mix(theme.colors.card, theme.id == "otto" ? 0x000000 : pigment,
+                       by: strength * (theme.id == "otto" ? 0.35 : 1))
+    }
+    static func of(_ item: WorkItem) -> Self {
+        let number = (item.number ?? item.id).lowercased().split(separator: ":").last.map(String.init) ?? ""
+        if number.hasPrefix("tj-pet") { return .pet }
+        let text = item.title.lowercased()
+        func matches(_ words: [String]) -> Bool { words.contains { text.contains($0) } }
+        if number.hasPrefix("pet-") || matches(["桌宠","agent pet","agentpet","奶龙","捉宠"]) { return .pet }
+        if number.hasPrefix("paper-") || matches(["研究","科研","论文","定理","推导","证明","理论","实验","数学","模型训练","推理加速","文献","审稿","bci","alignment","rlhf","架构搜索","数据集","收敛","算法"]) { return .research }
+        if matches(["创作","写作","插图","海报","排版","封面","读书","拍摄","版式","母版","字体","视频","剪辑","文章","公众号","短片","展览"]) { return .creative }
+        if matches(["系统","公开板","后台接活","调度","权限","派办","交接","留言板","内阁","审计","入职","用量","配额","进度表","通知","席位","流程","上下文","协作","名册","同步","备份","自动化","工具链","队列","编译","工作流","aisys"]) { return .system }
+        return .other
+    }
+
+    static func caption(_ item: WorkItem) -> String {
+        var title = item.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if title.contains("论文") && (title.contains("选题") || title.contains("选出") && title.contains("问题")) { return "论文选题" }
+        // A display alias is tied to the actual wording, never to a reusable work number.
+        if title.contains("桌宠") && title.contains("运行对话") { return "桌宠对话状态" }
+        if title.contains("未知收益函数") && title.contains("决策") { return "未知收益下的决策" }
+        if title.contains("桌宠") && title.contains("运行") && title.contains("未读") { return "运行和未读提醒" }
+        if title.contains("Windows") && (title.contains("桌宠验证") || title.contains("实机") && title.contains("发布")) { return "Win 版验证" }
+        if title.contains("后台接活") && title.contains("不抢前台") { return "后台接单" }
+        if title.contains("母版") && title.contains("字体") { return "沿用母版样式" }
+        if title.contains("账号") && title.contains("用量") { return "账号用量分配" }
+        if title.contains("口述短片") { return title.replacingOccurrences(of:"制作",with:"") }
+        if title.contains("公开板") && title.contains("收取") { return "留言板收件" }
+        if title.contains("文档") && title.contains("版式") { return "统一文档版式" }
+        if title.contains("桌宠") && title.contains("用量") { return "桌宠用量榜" }
+        if title.contains("任务") && title.contains("归并") { return "任务归并" }
+        for lead in ["请帮我","请你","请把","关于","继续推进","继续完成","请","优化一下"] where title.hasPrefix(lead) && title.count > lead.count + 3 {
+            title = String(title.dropFirst(lead.count))
+        }
+        if let part = title.split(whereSeparator: { "，。；（：|｜\n".contains($0) }).first,
+           part.count >= 4 && title.count > 13 { title = String(part) }
+        return title.count > 13 ? String(title.prefix(12)) + "…" : title
+    }
+
+    static func sections(_ lines: [TaskBrief.Line]) -> [TopicGroup] {
+        var index: [WorkTopic: Int] = [:]
+        var groups: [TopicGroup] = []
+        for line in lines {
+            let topic = line.topic
+            if let i = index[topic] { groups[i].lines.append(line) }
+            else { index[topic] = groups.count; groups.append(TopicGroup(topic: topic, lines: [line])) }
+        }
+        return groups
+    }
+}
+
+struct TopicGroup: Identifiable, Equatable {
+    let topic: WorkTopic
+    var lines: [TaskBrief.Line]
+    var id: String { topic.id }
+}
+
+struct TopicMark: View {
+    @Environment(\.panelTheme) var theme
+    let topic: WorkTopic
+    var body: some View {
+        DeskHeading(title: topic.rawValue)
+            .environment(\.deskReading, false)
+            .fixedSize()
+            .frame(width: 50, height: 28)
+            .foregroundStyle(theme.colors.ink)
+            .background {
+                let fill = topic.paper(theme, topic == .research || topic == .other ? 0.27 : 0.62)
+                if theme.style == .pixel { PixelBox().fill(fill) }
+                else { PanelBox(theme.style, .control, themeID: theme.id).fill(fill) }
+            }
+    }
+}
+
+/// The title and phase occupy the same columns on the desk and inside the panel.
+private struct TopicLine: View {
+    @Environment(\.panelTheme) var theme
+    let line: TaskBrief.Line
+    private var number: some View {
+        Text(line.progress).font(.system(size: 14, weight: .semibold)).monospacedDigit().fixedSize()
+    }
+    private var phase: some View {
+        PanelText(line.plainPhase, limit: 2).foregroundStyle(theme.colors.ink.opacity(0.79))
+    }
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                PanelText(line.shortTitle, bold: true, limit: 1).fixedSize()
+                Spacer(minLength: 0)
+                phase.fixedSize()
+                if line.count != nil { number }
+            }
+            HStack(spacing: 7) {
+                VStack(alignment: .leading, spacing: 3) {
+                    PanelText(line.shortTitle, bold: true, limit: 2)
+                    phase
+                }
+                Spacer(minLength: 0)
+                if line.count != nil { number }
+            }
+        }
+        .foregroundStyle(theme.colors.ink)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct TopicDeck: View {
+    @Environment(\.panelTheme) private var theme
+    let group: TopicGroup
+    let expanded: Bool
+    let toggle: () -> Void
+    var body: some View {
+        if let first = group.lines.first {
+            let layers = expanded ? 0 : min(group.lines.count - 1, 2)
+            let amount = expanded ? 0 : CGFloat(first.item.fraction ?? 0)
+            Button(action: toggle) {
+                HStack(spacing: 9) {
+                    TopicMark(topic: group.topic)
+                    if expanded {
+                        PanelText("\(group.lines.count)").foregroundStyle(theme.colors.muted)
+                        Spacer()
+                    } else { TopicLine(line: first) }
+                    PanelIcon(.down).rotationEffect(.degrees(expanded ? 180 : 0)).frame(width: 14, height: 14)
+                        .foregroundStyle(theme.colors.muted)
+                }
+                .padding(.leading, 9).padding(.trailing, 12).padding(.vertical, expanded ? 6 : 9)
+                .frame(maxWidth: .infinity, minHeight: expanded ? 40 : 50)
+                .panelFrame(group.topic.paper(theme, 0.055 + 0.18 * amount), lifted: layers == 0, depth: 2)
+                .background {
+                    ForEach((1...2).reversed().filter { $0 <= layers }, id: \.self) { i in
+                        Color.clear.panelFrame(group.topic.paper(theme, 0.20 + 0.10 * CGFloat(i)), lifted: i == layers, depth: 2)
+                            .padding(.horizontal, 6 * CGFloat(i)).offset(y: 6 * CGFloat(i))
+                    }
+                }
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .padding(.bottom, CGFloat(layers) * 6 + 2)
+                .help(first.item.title)
+                .accessibilityLabel(group.topic.rawValue + "，" + first.spoken)
+                .accessibilityValue(expanded ? "已展开" : "已折叠")
+        }
     }
 }
 
@@ -340,31 +529,41 @@ struct TaskPreview: View {
     let theme: PanelTheme
     let brief: TaskBrief
 
-    var body: some View {
-        let palette = theme.stationery
-        InkLeaf(theme: theme) {
-            VStack(alignment: .leading, spacing: 0) {
-                if brief.lines.isEmpty {
-                    HStack(spacing: 9) {
-                        DeskSymbol(kind: .checklist, selected: false)
-                        PanelText("没有在办的任务")
-                    }.padding(.vertical, 8)
-                }
-                ForEach(brief.lines) { line in
-                    if line.id != brief.lines.first?.id {
-                        Rectangle().fill(palette.colors.ink.opacity(0.13)).frame(height: 0.65)
+    var expanded = Set<String>()
+    var toggle: (String) -> Void = { _ in }
+    var select: (String) -> Void = { _ in }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            if brief.topics.isEmpty {
+                HStack(spacing: 9) {
+                    DeskSymbol(kind: .checklist, selected: false)
+                    PanelText("没有在办的任务")
+                }.padding(.vertical, 8)
+            }
+            ForEach(brief.topics) { original in
+                let section = TopicGroup(topic: original.topic, lines: original.lines.map { $0.displaying(summary.detail($0.item.number)) })
+                let open = expanded.contains(section.id)
+                TopicDeck(group: section, expanded: open) { toggle(section.id) }
+                if open {
+                    ForEach(section.lines) { line in
+                        Button { select(line.id) } label: {
+                            Row(line: line)
+                        }.buttonStyle(.plain).help(line.item.title)
                     }
-                    // The color behind a line may reach into the margin; the names stay where the text begins.
-                    Row(line: line.displaying(summary.detail(line.item.number))).padding(.horizontal, -8)
-                }
-                if let rest = brief.rest {
-                    PanelText(rest).foregroundStyle(palette.colors.muted).padding(.vertical, 6)
                 }
             }
-            .environment(\.panelTheme, palette)
-            .environment(\.deskReading, true)
+        }.padding(.vertical, 4)
+    }
+
+    var body: some View {
+        InkLeaf(theme: theme) {
+            ViewThatFits(in: .vertical) {
+                content.fixedSize(horizontal: false, vertical: true)
+                ScrollView { content }.frame(height: 392)
+            }.frame(maxHeight: 392)
         }
-        .frame(width: 304)
+        .frame(width: 346)
         .onAppear { summary.refresh() }
         .fixedSize(horizontal: false, vertical: true)
     }
@@ -375,36 +574,9 @@ struct TaskPreview: View {
         let line: TaskBrief.Line
 
         var body: some View {
-            ViewThatFits(in: .horizontal) {
-                if let count = line.count {
-                    HStack(spacing: 8) {
-                        PanelText(line.item.title, bold: true, limit: 1)
-                            .fixedSize()
-                        Spacer(minLength: 0)
-                        PanelText(line.progress, limit: 1)
-                            .foregroundStyle(theme.colors.muted)
-                            .fixedSize()
-                            .frame(minWidth: 38, alignment: .trailing)
-                        DeskMeter(completed: count.completed, total: count.total)
-                    }
-                }
-                HStack(spacing: 8) {
-                    PanelText(line.item.title, bold: true, limit: 2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    if let count = line.count {
-                        DeskMeter(completed: count.completed, total: count.total)
-                    } else {
-                        PanelText(line.progress, limit: 1)
-                            .foregroundStyle(line.call == nil ? theme.colors.muted : theme.colors.ink)
-                            .fixedSize()
-                    }
-                }
-            }
-            .foregroundStyle(theme.colors.ink)
-            .padding(.horizontal, 8).padding(.vertical, 8)
-            .background(line.call.map { theme.color($0).opacity(0.4) } ?? .clear,
-                        in: PanelBox(theme.style, .control, themeID: theme.id))
+            TopicLine(line: line)
+                .padding(.horizontal, 11).padding(.vertical, 9)
+                .panelFrame(line.topic.paper(theme, 0.045 + 0.19 * CGFloat(line.item.fraction ?? 0)))
             .contentShape(Rectangle())
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(line.spoken)

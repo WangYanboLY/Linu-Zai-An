@@ -24,7 +24,7 @@ sealed class Floating : Window
         ShowInTaskbar = false;
         ShowActivated = takesFocus;
         Topmost = true;
-        Title = "Agent Pet";
+        Title = "狸奴";
         Content = content;
         new WindowInteropHelper(this).EnsureHandle();
     }

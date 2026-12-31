@@ -11,6 +11,8 @@ struct PetPose: Equatable {
     var dream = 0
     /// Stays on for a moment after the landing.
     var happy = false
+    /// Small, discrete gestures keep each skin's silhouette intact.
+    var gesture = 0
 }
 
 struct Pet: Identifiable {
@@ -47,6 +49,7 @@ struct PetFigure: View {
     var status: TaskIcon = .active
     var animate = false
 
+    private var pixelArt: Bool { if case .pixel = pet.art { return true }; return false }
     var body: some View {
         Group {
             switch pet.art {
@@ -67,6 +70,8 @@ struct PetFigure: View {
                     .offset(x: -1 * scale, y: 3 * scale)
             }
         }
+        .rotationEffect(.degrees(pixelArt ? 0 : (pose.gesture == 1 ? -3 : (pose.gesture == 2 ? 3 : 0))), anchor: .bottom)
+        .offset(x: CGFloat(pose.gesture == 1 ? -1 : (pose.gesture == 2 ? 1 : 0)) * (pixelArt ? 3.5 : 2) * scale)
         .frame(width: 120 * scale, height: 90 * scale, alignment: .topLeading)
     }
 }
@@ -77,9 +82,10 @@ struct TaskPicture: View {
     let status: TaskIcon
     var animate = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("assistant.motion") private var motionEnabled = true
 
     var body: some View {
-        let plays = animate && !reduceMotion
+        let plays = animate && !reduceMotion && motionEnabled
         let nudge = plays && !icons.isOtto && status == .quiet
         let clip = plays ? icons.animation(for: status) : nil
         if nudge || clip != nil {
@@ -178,7 +184,7 @@ private struct StatusPlayer: NSViewRepresentable {
 
 /// All three live counts share one small speech slip. The icons make them
 /// distinguishable without colour, and a quiet count always keeps its place.
-private struct DeskTab: Shape {
+struct DeskTab: Shape {
     var pixel: Bool
 
     func path(in rect: CGRect) -> Path {

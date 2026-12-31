@@ -1,4 +1,4 @@
-# Agent Pet 的 Windows 版
+# 狸奴 的 Windows 版
 
 和 Mac 版一样，头顶三个圆圈从左到右依次显示进行中、新回答和需要处理的数量。OTTO 采用黑白配色，有未读时中间的圆圈显示为黑底白字。右键点桌宠可选像素、线条、简笔彩铅、奶龙和 OTTO 五个内置主题。换宠物时，选宠页和任务面板会换上对应的颜色、像素图章、线条表情或彩铅小画。奶龙保留奶黄色圆顶，自选图片保留小店窗框。采集器、待读判断和图片主题两边读的是同一份文件，像素小人直接从 Mac 版的源码里取，所以 Mac 版改了皮肤、配色或判断规则，Windows 版重新构建就跟上。面板的布局和零件是另写的，改了要两边各改一次。
 
@@ -6,7 +6,7 @@
 
 需要 Windows 10（1903 或更新）或 Windows 11，64 位，ARM 也可以。用到的 .NET Framework 4.8 系统自带，Python 已经放在程序文件夹里，不用另外安装。
 
-1. 打开 [Windows app 的构建记录](https://github.com/WangYanboLY/Multi-task-pet/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess)，点最近一次，在页面底部下载 `Agent-Pet-Windows`。需要登录 GitHub，附件保留 90 天。
+1. 打开 [Windows app 的构建记录](https://github.com/WangYanboLY/Linu-Zai-An/actions/workflows/windows.yml?query=branch%3Amain+is%3Asuccess)，点最近一次，在页面底部下载 `Agent-Pet-Windows`。需要登录 GitHub，附件保留 90 天。
 2. 解压到一个固定的文件夹，双击 `AgentPet.exe`。
 3. 程序没有代码签名，第一次打开时 Windows 可能提示“已保护你的电脑”。点“更多信息”，再点“仍要运行”。
 
@@ -16,7 +16,7 @@
 
 ## 奶龙和 OTTO
 
-三张静图和三张 GIF 已经在程序文件夹里，右键选择「奶龙」就能用，不用另外下载，也不联网。图片来源见[致谢](https://github.com/WangYanboLY/Multi-task-pet#致谢)，权利说明见程序文件夹里的 `skins\nai\NOTICE.txt`。
+三张静图和三张 GIF 已经在程序文件夹里，右键选择「奶龙」就能用，不用另外下载，也不联网。图片来源见[致谢](https://github.com/WangYanboLY/Linu-Zai-An#致谢)，权利说明见程序文件夹里的 `skins\nai\NOTICE.txt`。
 
 奶龙默认在任务进行时敲键盘，空闲时显示轻颤的绿眼奶蛋。在选宠页点任意一张图，进行中和空闲时就都显示这张图。右键点任意一张奶龙图片，选择「恢复自动切换」即可恢复默认行为。有任务需要处理时优先举双爪。新回答会让桌宠笑 3 秒，全部读完可提前结束。打开面板不会重新计时，旧未读只保留计数。关闭 Windows 动画效果时，桌宠和选宠页都显示静图。
 
@@ -29,7 +29,7 @@
 | Codex 和 ChatGPT 桌面版 | `%USERPROFILE%\.codex` |
 | Claude Code | `%USERPROFILE%\.claude` |
 | Claude 桌面版的 Code | `%LOCALAPPDATA%\Claude-Data`；旧版本在 `%LOCALAPPDATA%\Packages\Claude_…` 或 `%APPDATA%\Claude`，取最近用过的那个 |
-| ChatGPT 和 Claude 网页 | [浏览器伴侣](https://github.com/WangYanboLY/Multi-task-pet/blob/main/browser-extension/README.md)，和 Mac 版同一个扩展 |
+| ChatGPT 和 Claude 网页 | [浏览器伴侣](https://github.com/WangYanboLY/Linu-Zai-An/blob/main/browser-extension/README.md)，和 Mac 版同一个扩展 |
 
 和 Mac 版的差别：
 

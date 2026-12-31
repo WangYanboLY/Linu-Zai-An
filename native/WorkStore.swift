@@ -79,6 +79,10 @@ struct WorkEvent: Decodable, Identifiable, Equatable {
         let id = WorkLink.canonical(id)
         return ([conversation].compactMap { $0 } + (conversations ?? [])).contains { WorkLink.canonical($0) == id }
     }
+    func onlyInternal(_ hidden: Set<String>) -> Bool {
+        let keys = ([conversation].compactMap { $0 } + (conversations ?? [])).map(WorkLink.canonical)
+        return !keys.isEmpty && keys.allSatisfy(hidden.contains)
+    }
     var isResult: Bool { kind == "done" || kind == "ready" }
 }
 
@@ -88,6 +92,10 @@ final class WorkStore: ObservableObject {
     @Published private(set) var items: [WorkItem] = []
     @Published private(set) var events: [WorkEvent] = []
     @Published private(set) var showingNewResult = false
+    @Published private(set) var wording: [String: GoalWording] = [:]
+    func useWording(_ updated: [String: GoalWording]) {
+        if updated != wording { wording = updated }
+    }
     @Published private(set) var storageError: String?
     @Published private var record = Record()
     @Published private var links = Links()
@@ -359,7 +367,7 @@ final class WorkStore: ObservableObject {
 }
 
 /// Small files only this user can read, replaced in one step and never through a link.
-private enum PrivateFile {
+enum PrivateFile {
     static func read<Value: Decodable>(_ type: Value.Type, from url: URL) throws -> Value? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else {

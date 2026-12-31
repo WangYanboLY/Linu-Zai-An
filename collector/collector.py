@@ -289,7 +289,13 @@ def attach_answer(task, revision, at, evidence, reason):
                     updated_at=iso_from_ms(at), answer_evidence=evidence)
 
 
-def frame_task(thread, at, effect, reply):
+def frame_start(frame, thread_id, now):
+    row = getattr(frame, "readings", {}).get(thread_id)
+    at = getattr(row[1], "started_ms", None) if row else None
+    return iso_from_ms(at) if type(at) is int and 0 < at <= now else None
+
+
+def frame_task(thread, at, effect, reply, started=None):
     if effect in ("ended", "paused") and not reply:
         return None
     family_id, family = project_family(thread["cwd"], "Codex")
@@ -298,6 +304,8 @@ def frame_task(thread, at, effect, reply):
                 updated_at=iso_from_ms(at), status="idle", detail=None)
     if effect == "running":
         task.update(status="working", lane="running")
+        if started:
+            task["started_at"] = started
     elif effect == "waiting":
         task.update(status="waiting", lane="attention", needs_you=True, reason="正在等待处理")
     if reply:
@@ -355,7 +363,7 @@ def collect_codex(codex_home, timestamp, *, frame=None, separate=None):
                 continue
             if effect != "internal" and (effect in ("running","waiting") or (turn and turn["status"]=="inProgress")):
                 reply = unread_turn(history, thread, receipts.get(thread["id"], {}), timestamp) if modern else None
-                display = frame_task(thread, frame.evidence_time(thread["id"]), effect, reply)
+                display = frame_task(thread, frame.evidence_time(thread["id"]), effect, reply, frame_start(frame, thread["id"], timestamp))
                 if display is not None:
                     if separate is not None:
                         separate.add(id(display))
@@ -396,6 +404,8 @@ def collect_codex(codex_home, timestamp, *, frame=None, separate=None):
             task["answer_revision"] = "{}:{}".format(turn["rollout_ordinal"], turn["completed_at"])
         if status == "working":
             task["lane"] = "running"
+            if start and 0 < start <= timestamp:
+                task["started_at"] = iso_from_ms(start)
         elif turn["status"] in ("completed", "failed"):
             signals = triage.codex_signals(thread, turn, receipts.get(thread["id"]))
             signals["automatic"] |= automatic
@@ -411,11 +421,21 @@ def collect_codex(codex_home, timestamp, *, frame=None, separate=None):
                 revision = "{}:{}".format(answer["seq"], answer["done"] // 1000)
                 attach_answer(task, revision, answer["done"], "unread", "未读回答")
         if preserve and not task.get("needs_you") and (modern or not task.get("lane")):
-            display = frame_task(thread, frame.evidence_time(thread["id"]), effect, answer)
+            display = frame_task(thread, frame.evidence_time(thread["id"]), effect, answer, frame_start(frame, thread["id"], timestamp))
             if separate is not None:
                 separate.add(id(display))
             placed.append(display)
             continue
+        # Bind finished time only to the displayed turn. An older unread answer
+        # must never inherit the duration of a newer or attached internal turn.
+        if (turn["status"] == "completed" and turn["completed_at"]
+                and task.get("answer_revision") == "{}:{}".format(turn["rollout_ordinal"], turn["completed_at"])):
+            duration = turn["duration_ms"]
+            if type(duration) is int and 0 < duration <= timestamp:
+                task["duration_ms"] = duration
+            elif (type(turn["started_at"]) is int and type(turn["completed_at"]) is int
+                  and 0 < turn["started_at"] < turn["completed_at"] <= timestamp // 1000):
+                task["duration_ms"] = 1000 * (turn["completed_at"] - turn["started_at"])
         if "lane" in task:
             placed.append(task)
         elif timestamp - updated_ms <= CODEX_RECENT_SECONDS * 1000:
@@ -783,6 +803,8 @@ def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions, *, se
             task["detail"] += " · Task 清单进度"
         if status == "working":
             task["lane"] = "running"
+            if raw_status == "busy" and 0 < status_updated_ms <= timestamp:
+                task["started_at"] = iso_from_ms(status_updated_ms)
         elif status == "waiting":
             signals = {"waiting": triage.waiting(data.get("waitingFor"))}
             place(task, triage.judge(signals, timestamp), signals=signals)
@@ -790,15 +812,60 @@ def live_claude_sessions(claude_home, desktop, timestamp, prior_revisions, *, se
     return tasks
 
 
-def codex_library(codex_home):
+def conversation_index(codex_home, threads, names):
+    """Index role and participation using only metadata, never the actual message."""
+    history = codex_home / "thread_history_1.sqlite"
+    people = names if isinstance(names, dict) else {}
+    relays = people.get("relay_threads", [])
+    if not isinstance(relays, list):
+        relays = []
+    index = {}
+    for thread in threads:
+        tid = thread["id"]
+        name = people.get(tid)
+        if not isinstance(name, str) or not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9_· -]{2,24}", name):
+            name = None
+        kind = thread.get("thread_source")
+        audience = "direct"
+        if kind in {"guardian_review", "subagent", "agent_created_thread", "automation"}:
+            audience = "internal"
+        if tid in relays:
+            audience = "relay"
+        index["codex:" + tid] = dict(audience=audience, seat=name)
+    ids = [t["id"] for t in threads]
+    # Stop at three personal turns. Background handoffs do not count as exchanges.
+    for i in range(0, len(ids), 300):
+        chunk = ids[i:i+300]
+        rows = read_sqlite(history, """
+            WITH selected(id) AS (VALUES """ + ",".join("(?)" for _ in chunk) + """)
+            SELECT id, (SELECT count(*) FROM (
+                SELECT 1 FROM thread_turns t WHERE t.thread_id=selected.id
+                AND t.root_turn_id=t.turn_id AND EXISTS (
+                    SELECT 1 FROM thread_items i WHERE i.thread_id=t.thread_id AND
+                    i.turn_id=t.turn_id AND i.item_id=t.first_user_item_id AND i.item_type='userMessage')
+                LIMIT 3
+            )) AS n FROM selected""", tuple(chunk))
+        for row in rows:
+            entry = index["codex:" + row["id"]]
+            entry["familiar"] = row["n"] >= 3
+            if entry["audience"] == "internal" and row["n"] >= 2:
+                entry["audience"] = "direct"
+    return index
+
+
+def codex_library(codex_home, index=None, names=None):
     """Every top-level Codex conversation that has not been archived."""
+    threads = codex_threads(codex_home)
+    if index is not None:
+        index.update(conversation_index(codex_home, threads, names))
     return [{
+        **(index or {}).get("codex:" + thread["id"], {}),
         "id": "codex:" + thread["id"],
         "source": "Codex",
         "title": clean_title(thread["name"] or thread["title"], "Codex 任务"),
         "project": project_family(thread["cwd"], "")[1] or None,
         "updated_at": iso_from_ms(thread["updated_ms"]),
-    } for thread in codex_threads(codex_home)]
+    } for thread in threads]
 
 
 def transcript_title(path):
@@ -991,7 +1058,8 @@ class Collector:
         """Every conversation this computer knows about, for the panel's search."""
         with self.lock:
             web = list(self.web_library.values())
-        conversations = codex_library(self.codex_home) + claude_library(self.claude_home, self.desktop_home)
+        self.directory = {}
+        conversations = codex_library(self.codex_home, self.directory, safe_json(self.home / "人员映射.json")) + claude_library(self.claude_home, self.desktop_home)
         conversations.sort(key=lambda item: item["updated_at"], reverse=True)
         conversations += web
         if conversations != self.library_written:
@@ -1050,6 +1118,19 @@ class Collector:
             if extra.is_dir() and not any(p.is_symlink() for p in (extra, code, desk)):
                 tasks.extend(collect_claude(code, desk, timestamp, secondary=True))
         tasks.sort(key=lambda task: (order.get(task["status"], 6), task["family"], task["title"]))
+        if not hasattr(self, "directory"):
+            self.directory = conversation_index(self.codex_home, codex_threads(self.codex_home),
+                                                safe_json(self.home / "人员映射.json"))
+        # Same two desktop profiles as Analytics; no inference from conversation titles.
+        local_profiles = (self.extra_profile is not None and self.extra_profile.is_dir()
+                          and not self.extra_profile.is_symlink() and (self.home / "人员映射.json").is_file())
+        for task in tasks:
+            task.update(self.directory.get(task.get("id"), {}))
+            if local_profiles and task.get("source") == "Claude" and not task.get("seat"):
+                if task["id"].startswith("claude-code-2:"):
+                    task["seat"] = "Claude 2"
+                elif task["id"].startswith("claude-code:"):
+                    task["seat"] = "Claude"
         result = {"generated_at": iso_from_ms(timestamp), "tasks": tasks}
         atomic_json(self.home / "tasks.json", result)
         self.write_work(timestamp, primary)
@@ -1067,7 +1148,7 @@ class Collector:
         except Exception as error:  # The transcripts belong to other apps and can change shape.
             kind = "{}:{}".format(type(error).__name__, error.__traceback__.tb_lineno)
             if kind != self.work_error:
-                print("Agent Pet work items skipped: " + kind, file=sys.stderr)
+                print("Linu work items skipped: " + kind, file=sys.stderr)
             self.work_error = kind
 
 
@@ -1136,7 +1217,7 @@ def is_orphan(parent_pid):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Local task feed for Agent Pet")
+    parser = argparse.ArgumentParser(description="Local task feed for Linu")
     parser.add_argument("--once", action="store_true", help="write one snapshot and exit")
     parser.add_argument("--parent-pid", type=int, help="exit if the owning app exits")
     args = parser.parse_args()

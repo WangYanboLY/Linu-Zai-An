@@ -83,14 +83,26 @@ struct PanelTheme: Identifiable {
     var stationery: Self {
         guard id != "otto" else { return self }
         var panel = self
-        let wash = NSColor(colors.desk).usingColorSpace(.sRGB)?
-            .blended(withFraction: 0.47, of: NSColor(Color(hex: 0xE0DCD3)))
-        let dark = style == .pixel ? Color(hex: 0x34332F) : Color(hex: 0x303D3A)
-        panel.colors = Colors(desk: wash.map { Color(nsColor: $0) } ?? colors.desk,
-            paper: Color(hex: 0xF6F3EB), card: Color(hex: 0xFFFDF8),
-            ink: dark, muted: Color(hex: 0x586663), running: Color(hex: 0xA5C1AC),
-            answers: Color(hex: 0xE1C38E), attention: Color(hex: 0xDB9B87), laneInk: dark)
+        // Let each pet tint the frame and the paper, keeping a neutral reading surface.
+        let desk = Self.mix(colors.desk, 0xF0EEE9, by: 0.35)
+        let ink = Self.mix(desk, 0x181D26, by: 0.91)
+        panel.colors = Colors(desk: desk,
+            paper: Self.mix(desk, 0xFCFBF8, by: 0.87), card: Color(hex: 0xFFFEFB),
+            ink: ink, muted: Self.mix(desk, 0x303844, by: 0.75),
+            running: Self.mix(desk, 0x94B594, by: 0.68),
+            answers: Self.mix(desk, 0xEDC775, by: 0.78),
+            attention: Self.mix(desk, 0xDF7E66, by: 0.79), laneInk: ink)
         return panel
+    }
+
+    static func mix(_ base: Color, _ other: UInt32, by fraction: CGFloat) -> Color {
+        let rgb = NSColor(base).usingColorSpace(.sRGB)
+        let tint = NSColor(Color(hex: other)).usingColorSpace(.sRGB)!
+        return Color(nsColor: rgb?.blended(withFraction: fraction, of: tint) ?? tint)
+    }
+
+    var mark: Color {
+        id == "otto" ? colors.ink : Self.mix(colors.desk, 0x224B5E, by: 0.67)
     }
 
     func framed(for pet: Pet) -> Self {

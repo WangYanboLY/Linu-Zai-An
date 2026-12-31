@@ -15,7 +15,7 @@ static class Program
         if (!File.Exists(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "skins", "pixel.json")))
         {
             // Opened from inside the zip file, Windows only unpacks the program itself.
-            MessageBox.Show("请先把整个压缩包解压到一个文件夹，再打开里面的 AgentPet.exe。", "Agent Pet");
+            MessageBox.Show("请先把整个压缩包解压到一个文件夹，再打开里面的 AgentPet.exe。", "狸奴");
             return;
         }
         new PetApp().Run();
