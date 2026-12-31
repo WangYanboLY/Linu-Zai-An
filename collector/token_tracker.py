@@ -4,7 +4,6 @@ import argparse
 from collections import Counter
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import json
 import os
@@ -572,7 +571,14 @@ def collect(home=None, now=None):
     lockpath = directory / "token-tracker.lock"
     fd = os.open(lockpath, os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        # The descriptor stays open for the entire scan. Windows can lock
+        # the first byte even when the lock file itself is still empty.
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fd, fcntl.LOCK_EX)
         fd2 = os.open(dbpath, os.O_CREAT | os.O_RDWR, 0o600)
         os.close(fd2)
         os.chmod(dbpath, 0o600)
