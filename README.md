@@ -1,14 +1,25 @@
-# Agent Pet
+<p align="center">
+  <img src="https://raw.githubusercontent.com/WangYanboLY/Linu-Zai-An/main/assets/AgentPetIcon.png" width="80" alt="狸奴">
+</p>
 
-一个运行在 Mac 和 Windows 桌面上的悬浮小桌宠。鼠标移入桌宠时，展开任务面板，查看 GPT 与 Claude 的对话族、待处理事项和新回答，也可以随手保存想法。
+<h1 align="center">狸奴在案 · Linu</h1>
 
-<img src="https://raw.githubusercontent.com/WangYanboLY/Multi-task-pet/main/assets/AgentPetIcon.png" width="128" alt="Agent Pet">
+<p align="center">
+  <strong>一只住在桌角、替你照看 Codex 和 Claude 的桌宠。</strong><br>
+  macOS · Windows
+</p>
 
-![简笔彩铅选宠页](https://raw.githubusercontent.com/WangYanboLY/Multi-task-pet/main/assets/themes.png)
+<p align="center">
+  <img src="https://raw.githubusercontent.com/WangYanboLY/Linu-Zai-An/main/assets/pixel-picker.png" width="536" alt="狸奴的像素选宠页，24 只桌宠中选中了奶油猫">
+</p>
+
+Codex 在跑测试，Claude 在改文档。你可以把窗口收起来，瞄一眼狸奴头顶的三个数字，就知道还有多少对话在进行、收到了几条新回答、几件事正等你拿主意。
+
+从 5 个主题、44 只桌宠里挑一只作伴。点开面板看进度，需要你确认时，点提醒就能回到对应的对话。
 
 ## Windows 版
 
-支持 Windows 10（1903 或更新）和 Windows 11，x64 与 ARM。下载、安装、数据位置，以及和 Mac 版的差别，见 [windows/README.md](https://github.com/WangYanboLY/Multi-task-pet/blob/main/windows/README.md)。
+支持 Windows 10（1903 或更新）和 Windows 11，x64 与 ARM。下载、安装、数据位置，以及和 Mac 版的差别，见 [windows/README.md](https://github.com/WangYanboLY/Linu-Zai-An/blob/main/windows/README.md)。
 
 ## 启动 Mac 版
 
@@ -22,7 +33,7 @@ cd native
 open "$HOME/Applications/Agent Pet.app"
 ```
 
-启动后桌宠显示在屏幕右下角，可拖动；鼠标移入显示面板。面板右上角有刷新、收起和退出按钮。应用退出时会停止它启动的本机收集器。当前版本不会自动添加开机启动项。
+单击桌宠查看对话，再点一下收起，双击固定面板。把鼠标停在它身边的玩具上，就能预览任务进度。拖动桌宠可以换位置。面板右上角有刷新、收起和退出按钮。应用退出时会停止它启动的本机收集器。当前版本不会自动添加开机启动项。
 
 构建脚本默认将应用放到本机 `~/Applications`，避免源码位于 iCloud 同步目录时同步附加信息影响签名校验。可用 `AGENT_PET_OUTPUT_BUNDLE` 指定其他输出位置。
 
